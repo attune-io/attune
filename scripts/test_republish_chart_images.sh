@@ -4,7 +4,8 @@
 #
 # The republish helper rewrites a local chart to the rendered image,
 # falls back when that tag was never published, and does not push
-# unless --push is set.
+# unless --push is set. The rendered tag is Chart.appVersion with a
+# leading v removed, the same rule as attune.imageTag.
 
 set -euo pipefail
 
@@ -23,16 +24,40 @@ if ! command -v helm >/dev/null 2>&1; then
   exit 1
 fi
 
+# Keep this on the live chart. A hardcoded release goes stale on the
+# next version bump and fails the next pull request that runs this file.
+APP_VERSION="$(awk '/^appVersion:/{print $2; exit}' "${ROOT}/charts/attune/Chart.yaml")"
+BARE="${APP_VERSION#v}"
+if [[ -z "$BARE" ]]; then
+  echo "FAIL: Chart.appVersion is empty"
+  echo "DONE: ok=false reason=no-app-version"
+  exit 1
+fi
+IMAGE="ghcr.io/attune-io/attune:${BARE}"
+VTAG="v${BARE}"
+export VTAG
+
+spoil_latest() {
+  python3 - "$1" "$IMAGE" << 'PY'
+import pathlib, sys
+path = pathlib.Path(sys.argv[1])
+image = sys.argv[2]
+text = path.read_text(encoding="utf-8")
+if image not in text:
+    sys.stderr.write("FAIL: %s does not contain %s\n" % (path, image))
+    raise SystemExit(1)
+path.write_text(
+    text.replace(image, "ghcr.io/attune-io/attune:latest"),
+    encoding="utf-8",
+    newline="\n",
+)
+PY
+}
+
 TMP="$(mktemp -d)"
 trap 'rm -rf "${TMP}"' EXIT
 cp -R "${ROOT}/charts/attune" "${TMP}/attune"
-python3 - "${TMP}/attune/Chart.yaml" << 'PY'
-import pathlib, sys
-path = pathlib.Path(sys.argv[1])
-text = path.read_text()
-text = text.replace("ghcr.io/attune-io/attune:0.1.39", "ghcr.io/attune-io/attune:latest")
-path.write_text(text)
-PY
+spoil_latest "${TMP}/attune/Chart.yaml"
 
 # Invoked through EXISTS_CMD, not by a direct call.
 # shellcheck disable=SC2329
@@ -59,19 +84,19 @@ if grep -q 'attune:latest' "${TMP}/attune/Chart.yaml"; then
   echo "DONE: ok=false reason=latest-remained"
   exit 1
 fi
-if ! grep -q 'ghcr.io/attune-io/attune:0.1.39' "${TMP}/attune/Chart.yaml"; then
-  echo "FAIL: annotation was not pinned to the rendered 0.1.39 tag"
+if ! grep -F -q "$IMAGE" "${TMP}/attune/Chart.yaml"; then
+  echo "FAIL: annotation was not pinned to the rendered ${BARE} tag"
   echo "DONE: ok=false reason=missing-rendered-tag"
   exit 1
 fi
-echo "OK: plan rewrote :latest to 0.1.39 without pushing"
+echo "OK: plan rewrote :latest to ${BARE} without pushing"
 
 echo "DO: missing bare tag falls back to the published v tag"
 cp -R "${ROOT}/charts/attune" "${TMP}/fallback"
 # Invoked through EXISTS_CMD, not by a direct call.
 # shellcheck disable=SC2329
 exists_v_only() {
-  [[ "$1" == "v0.1.39" ]]
+  [[ "$1" == "$VTAG" ]]
 }
 export -f exists_v_only
 set +e
@@ -84,13 +109,13 @@ if [[ "$status" -ne 0 ]]; then
   echo "DONE: ok=false reason=fallback-failed"
   exit 1
 fi
-if ! grep -q 'ghcr.io/attune-io/attune:v0.1.39' "${TMP}/fallback/Chart.yaml"; then
-  echo "FAIL: missing bare tag did not fall back to v0.1.39"
+if ! grep -F -q "ghcr.io/attune-io/attune:${VTAG}" "${TMP}/fallback/Chart.yaml"; then
+  echo "FAIL: missing bare tag did not fall back to ${VTAG}"
   cat "${TMP}/fallback.txt"
   echo "DONE: ok=false reason=no-v-fallback"
   exit 1
 fi
-echo "OK: fallback selected v0.1.39"
+echo "OK: fallback selected ${VTAG}"
 
 echo "DO: --push records helm push and cosign sign, and does not run them"
 RECORD="${TMP}/record"
@@ -98,13 +123,7 @@ mkdir -p "$RECORD"
 export REPUBLISH_RECORD_DIR="$RECORD"
 export EXISTS_CMD=exists_all
 cp -R "${ROOT}/charts/attune" "${TMP}/push"
-python3 - "${TMP}/push/Chart.yaml" << 'PY'
-import pathlib, sys
-path = pathlib.Path(sys.argv[1])
-text = path.read_text()
-text = text.replace("ghcr.io/attune-io/attune:0.1.39", "ghcr.io/attune-io/attune:latest")
-path.write_text(text)
-PY
+spoil_latest "${TMP}/push/Chart.yaml"
 set +e
 bash "$SCRIPT" --chart "${TMP}/push" --push > "${TMP}/push.txt" 2>&1
 status=$?
@@ -161,13 +180,7 @@ echo "OK: unchanged chart is signed without a new push"
 
 echo "DO: a registry check error does not fall back to another tag"
 cp -R "${ROOT}/charts/attune" "${TMP}/boom"
-python3 - "${TMP}/boom/Chart.yaml" << 'PY'
-import pathlib, sys
-path = pathlib.Path(sys.argv[1])
-text = path.read_text()
-text = text.replace("ghcr.io/attune-io/attune:0.1.39", "ghcr.io/attune-io/attune:latest")
-path.write_text(text)
-PY
+spoil_latest "${TMP}/boom/Chart.yaml"
 # Invoked through EXISTS_CMD, not by a direct call.
 # shellcheck disable=SC2329
 exists_boom() { echo "registry unavailable" >&2; return 2; }
