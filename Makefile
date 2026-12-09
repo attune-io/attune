@@ -397,11 +397,11 @@ undeploy: ## Undeploy operator from the cluster
 
 # k3d settings (lightweight, fast startup)
 K3D_CLUSTER_NAME ?= attune
-K3S_VERSION ?= v1.36.4-k3s1
+K3S_VERSION ?= v1.37.3-k3s1
 
 # Kind settings (upstream K8s, production-accurate)
 KIND_CLUSTER_NAME ?= attune
-KIND_NODE_IMAGE ?= kindest/node:v1.36.4
+KIND_NODE_IMAGE ?= kindest/node:v1.37.0
 
 .PHONY: k3d-create
 k3d-create: ## Create a k3d cluster for local dev (fast, uses k3s)

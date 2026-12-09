@@ -79,16 +79,17 @@ jobs:
     needs: prepare-matrix
     runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 75
-    # 1.37 is a k3s prerelease image. On the scheduled all-matrix, do not
-    # fail Nightly Results when only that cell is red. A targeted
-    # workflow_dispatch of v1.37 still fails the run on test failure.
+    # Every current cell, including 1.37, sets experimental to false, so a
+    # red cell fails the scheduled nightly. Keep this expression for a
+    # future prerelease minor: schedule stays green, a targeted dispatch
+    # still fails.
     continue-on-error: ${{ matrix.experimental && github.event_name == 'schedule' }}
     env:
       SELECTED_SUITE: ${{ needs.prepare-matrix.outputs.suite }}
       CLUSTER_NAME: e2e-${{ matrix.k8s-version }}-${{ github.run_id }}-${{ github.run_attempt }}
       KUBECONFIG: ${{ github.workspace }}/.kubeconfig-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.k8s-version }}-${{ needs.prepare-matrix.outputs.suite }}
     strategy:
-      max-parallel: 4
+      max-parallel: 6
       fail-fast: false
       matrix: ${{ fromJSON(needs.prepare-matrix.outputs.matrix) }}
     steps:
