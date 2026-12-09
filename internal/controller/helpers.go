@@ -1143,16 +1143,9 @@ func (r *AttunePolicyReconciler) checkQuotaCompatibility(ctx context.Context, na
 	return checkQuotaForPod(limitRangeList.Items, quotaList.Items, pod, container, r.inPlacePodLevelResources(), currentResources, target)
 }
 
-// checkQuotaCompatibilityFromLists validates that the target resources respect
-// pre-fetched LimitRange and ResourceQuota constraints. This avoids redundant
-// API calls when multiple pods are checked in the same namespace.
-func checkQuotaCompatibilityFromLists(limitRanges []corev1.LimitRange, quotas []corev1.ResourceQuota, currentResources, target corev1.ResourceRequirements) error {
-	return checkQuotaForPod(limitRanges, quotas, nil, "", false, currentResources, target)
-}
-
-// checkQuotaForPod is checkQuotaCompatibilityFromLists with the pod the
-// resize would change. LimitRange stays per container. ResourceQuota uses
-// the change in the pod's quota charge, and skips a quota whose scopes do
+// checkQuotaForPod validates pre-fetched LimitRange and ResourceQuota
+// constraints. LimitRange stays per container. ResourceQuota uses the
+// change in the pod's quota charge, and skips a quota whose scopes do
 // not match the pod. A nil pod keeps the single-container delta.
 func checkQuotaForPod(limitRanges []corev1.LimitRange, quotas []corev1.ResourceQuota, pod *corev1.Pod, container string, inPlace bool, currentResources, target corev1.ResourceRequirements) error {
 	if err := checkLimitRangeTargets(limitRanges, target); err != nil {
@@ -1224,7 +1217,6 @@ func checkQuotaHeadroom(quota corev1.ResourceQuota, current, target corev1.Resou
 }
 
 func checkQuotaHeadroomAmounts(quota corev1.ResourceQuota, cpuDelta, memDelta, cpuLimDelta, memLimDelta int64) error {
-
 	if cpuDelta > 0 {
 		if hardCPU, usedCPU, ok := quotaHardUsed(quota, corev1.ResourceRequestsCPU, corev1.ResourceCPU); ok {
 			headroom := hardCPU.MilliValue() - usedCPU.MilliValue()
