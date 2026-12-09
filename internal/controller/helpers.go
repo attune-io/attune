@@ -1151,9 +1151,9 @@ func checkQuotaForPod(limitRanges []corev1.LimitRange, quotas []corev1.ResourceQ
 	if err := checkLimitRangeTargets(limitRanges, target); err != nil {
 		return err
 	}
-	cpu, mem, cpuLim, memLim := quotaIncreaseForPod(pod, container, inPlace, currentResources, target)
+	cpu, mem, cpuLim, memLim, scopePod := podQuotaCharge(pod, container, inPlace, currentResources, target)
 	for _, quota := range quotas {
-		if pod != nil && !quotaAppliesToPod(quota, pod) {
+		if scopePod != nil && !quotaAppliesToPod(quota, scopePod) {
 			continue
 		}
 		if err := checkQuotaHeadroomAmounts(quota, cpu, mem, cpuLim, memLim); err != nil {
@@ -1271,8 +1271,18 @@ func checkQuotaHeadroomAmounts(quota corev1.ResourceQuota, cpuDelta, memDelta, c
 // Decreases stay zero so a reservation does not free quota the
 // apiserver still counts.
 func quotaIncreaseForPod(pod *corev1.Pod, container string, inPlace bool, current, target corev1.ResourceRequirements) (cpuMilli, memBytes, cpuLimMilli, memLimBytes int64) {
+	cpuMilli, memBytes, cpuLimMilli, memLimBytes, _ = podQuotaCharge(pod, container, inPlace, current, target)
+	return cpuMilli, memBytes, cpuLimMilli, memLimBytes
+}
+
+// podQuotaCharge returns the positive quota delta and the pod shape
+// scopes are matched against. scopePod is nil when there is no pod.
+// The returned pod is a copy, so a later overwrite of the live pod
+// does not change which quotas a refund touches.
+func podQuotaCharge(pod *corev1.Pod, container string, inPlace bool, current, target corev1.ResourceRequirements) (cpuMilli, memBytes, cpuLimMilli, memLimBytes int64, scopePod *corev1.Pod) {
 	if pod == nil || container == "" {
-		return positiveQuotaDeltas(current, target)
+		cpuMilli, memBytes, cpuLimMilli, memLimBytes = positiveQuotaDeltas(current, target)
+		return cpuMilli, memBytes, cpuLimMilli, memLimBytes, nil
 	}
 	planned := resize.PlannedPod(pod, container, target, inPlace)
 	liveCPU, liveMem := resize.PodRequestTotals(pod)
@@ -1291,13 +1301,14 @@ func quotaIncreaseForPod(pod *corev1.Pod, container string, inPlace bool, curren
 	if d := planLimMem - liveLimMem; d > 0 {
 		memLimBytes = d
 	}
-	return cpuMilli, memBytes, cpuLimMilli, memLimBytes
+	return cpuMilli, memBytes, cpuLimMilli, memLimBytes, planned
 }
 
 // quotaAppliesToPod reports whether a ResourceQuota charges this pod.
 // An empty scope list matches every pod. Terminating, NotTerminating,
-// BestEffort, NotBestEffort, and PriorityClass are matched. An unknown
-// scope still matches, so the quota is not ignored.
+// BestEffort, NotBestEffort, PriorityClass, and
+// CrossNamespacePodAffinity are matched. VolumeAttributesClass does
+// not apply to pods. A scope this operator does not know still matches.
 func quotaAppliesToPod(quota corev1.ResourceQuota, pod *corev1.Pod) bool {
 	if pod == nil {
 		return true
@@ -1329,6 +1340,10 @@ func podMatchesQuotaScope(scope corev1.ResourceQuotaScope, pod *corev1.Pod) bool
 		return !podIsBestEffort(pod)
 	case corev1.ResourceQuotaScopePriorityClass:
 		return pod.Spec.PriorityClassName != ""
+	case corev1.ResourceQuotaScopeCrossNamespacePodAffinity:
+		return podHasCrossNamespaceAffinity(pod)
+	case corev1.ResourceQuotaScopeVolumeAttributesClass:
+		return false
 	default:
 		return true
 	}
@@ -1346,6 +1361,10 @@ func podMatchesScopeExpression(expr corev1.ScopedResourceSelectorRequirement, po
 		return matchBoolScope(expr, !podIsBestEffort(pod))
 	case corev1.ResourceQuotaScopePriorityClass:
 		return matchStringScope(expr, pod.Spec.PriorityClassName)
+	case corev1.ResourceQuotaScopeCrossNamespacePodAffinity:
+		return matchBoolScope(expr, podHasCrossNamespaceAffinity(pod))
+	case corev1.ResourceQuotaScopeVolumeAttributesClass:
+		return false
 	default:
 		return true
 	}
@@ -1364,9 +1383,66 @@ func matchBoolScope(expr corev1.ScopedResourceSelectorRequirement, ok bool) bool
 			}
 		}
 		return false
+	case corev1.ScopeSelectorOpNotIn:
+		value := "false"
+		if ok {
+			value = "true"
+		}
+		for _, v := range expr.Values {
+			if v == value {
+				return false
+			}
+		}
+		return true
 	default:
 		return true
 	}
+}
+
+func podHasCrossNamespaceAffinity(pod *corev1.Pod) bool {
+	if pod == nil || pod.Spec.Affinity == nil {
+		return false
+	}
+	return podAffinityCrossNamespace(pod.Spec.Affinity.PodAffinity) ||
+		podAntiAffinityCrossNamespace(pod.Spec.Affinity.PodAntiAffinity)
+}
+
+func podAffinityCrossNamespace(affinity *corev1.PodAffinity) bool {
+	if affinity == nil {
+		return false
+	}
+	for i := range affinity.RequiredDuringSchedulingIgnoredDuringExecution {
+		if affinityTermCrossNamespace(affinity.RequiredDuringSchedulingIgnoredDuringExecution[i]) {
+			return true
+		}
+	}
+	for i := range affinity.PreferredDuringSchedulingIgnoredDuringExecution {
+		if affinityTermCrossNamespace(affinity.PreferredDuringSchedulingIgnoredDuringExecution[i].PodAffinityTerm) {
+			return true
+		}
+	}
+	return false
+}
+
+func podAntiAffinityCrossNamespace(affinity *corev1.PodAntiAffinity) bool {
+	if affinity == nil {
+		return false
+	}
+	for i := range affinity.RequiredDuringSchedulingIgnoredDuringExecution {
+		if affinityTermCrossNamespace(affinity.RequiredDuringSchedulingIgnoredDuringExecution[i]) {
+			return true
+		}
+	}
+	for i := range affinity.PreferredDuringSchedulingIgnoredDuringExecution {
+		if affinityTermCrossNamespace(affinity.PreferredDuringSchedulingIgnoredDuringExecution[i].PodAffinityTerm) {
+			return true
+		}
+	}
+	return false
+}
+
+func affinityTermCrossNamespace(term corev1.PodAffinityTerm) bool {
+	return len(term.Namespaces) > 0 || term.NamespaceSelector != nil
 }
 
 func matchStringScope(expr corev1.ScopedResourceSelectorRequirement, value string) bool {
@@ -1526,9 +1602,21 @@ func tryReserveQuotaForPod(checks *resizePreChecks, pod *corev1.Pod, container s
 	if err := checkQuotaForPod(checks.limitRanges, checks.quotas, pod, container, inPlace, current, target); err != nil {
 		return err
 	}
-	cpu, mem, cpuLim, memLim := quotaIncreaseForPod(pod, container, inPlace, current, target)
-	applyQuotaUsedDeltaForPod(checks.quotas, pod, cpu, mem, cpuLim, memLim)
+	cpu, mem, cpuLim, memLim, scopePod := podQuotaCharge(pod, container, inPlace, current, target)
+	applyQuotaUsedDeltaForPod(checks.quotas, scopePod, cpu, mem, cpuLim, memLim)
 	return nil
+}
+
+// refundQuotaCharged removes a reservation recorded before the pod
+// object was overwritten. scopePod is the planned pod from that
+// reservation, and the four amounts are the charge that was added.
+func refundQuotaCharged(checks *resizePreChecks, scopePod *corev1.Pod, cpuMilli, memBytes, cpuLimMilli, memLimBytes int64) {
+	if checks == nil {
+		return
+	}
+	checks.quotaMu.Lock()
+	defer checks.quotaMu.Unlock()
+	applyQuotaUsedDeltaForPod(checks.quotas, scopePod, -cpuMilli, -memBytes, -cpuLimMilli, -memLimBytes)
 }
 
 // refundQuota removes a reservation made by tryReserveQuota.
