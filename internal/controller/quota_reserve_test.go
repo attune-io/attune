@@ -155,6 +155,64 @@ func TestTryReserveQuota_OneWinner(t *testing.T) {
 	assert.Equal(t, int64(500), got.MilliValue())
 }
 
+func TestTryReserveQuotaForPod_InitContainerDominatesCharge(t *testing.T) {
+	checks := &resizePreChecks{
+		quotas: []corev1.ResourceQuota{
+			quotaWith(corev1.ResourceRequestsCPU, corev1.ResourceRequestsCPU, "1", "1"),
+		},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "app", Namespace: "default"},
+		Spec: corev1.PodSpec{
+			InitContainers: []corev1.Container{{
+				Name: "init",
+				Resources: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
+				},
+			}},
+			Containers: []corev1.Container{{
+				Name: "app",
+				Resources: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")},
+				},
+			}},
+		},
+	}
+	current := reqTarget("100m", "0")
+	target := reqTarget("200m", "0")
+	require.NoError(t, tryReserveQuotaForPod(checks, pod, "app", false, current, target))
+	got := checks.quotas[0].Status.Used[corev1.ResourceRequestsCPU]
+	assert.Equal(t, int64(1000), got.MilliValue(), "pod charge stays 1 CPU, so used is unchanged")
+}
+
+func TestTryReserveQuotaForPod_TerminatingQuotaSkipsRunningPod(t *testing.T) {
+	deadline := int64(30)
+	fullJobs := quotaWith(corev1.ResourceRequestsCPU, corev1.ResourceRequestsCPU, "1", "1")
+	fullJobs.Name = "jobs"
+	fullJobs.Spec.Scopes = []corev1.ResourceQuotaScope{corev1.ResourceQuotaScopeTerminating}
+	running := quotaWith(corev1.ResourceRequestsCPU, corev1.ResourceRequestsCPU, "2", "100m")
+	running.Name = "workloads"
+	running.Spec.Scopes = []corev1.ResourceQuotaScope{corev1.ResourceQuotaScopeNotTerminating}
+	checks := &resizePreChecks{quotas: []corev1.ResourceQuota{fullJobs, running}}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "app", Namespace: "default"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{
+				Name: "app",
+				Resources: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")},
+				},
+			}},
+		},
+	}
+	require.NoError(t, tryReserveQuotaForPod(checks, pod, "app", false, reqTarget("100m", "0"), reqTarget("200m", "0")))
+
+	pod.Spec.ActiveDeadlineSeconds = &deadline
+	err := tryReserveQuotaForPod(checks, pod, "app", false, reqTarget("100m", "0"), reqTarget("200m", "0"))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "jobs")
+}
+
 func TestResizeContainer_ReservedQuotaSkipsLaterIncrease(t *testing.T) {
 	pod := func(name string) *corev1.Pod {
 		return &corev1.Pod{
