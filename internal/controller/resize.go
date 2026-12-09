@@ -1128,7 +1128,7 @@ func (r *AttunePolicyReconciler) resizeContainer(
 	// Snapshot before ResizePod. A successful persist replaces *pod with
 	// the resized spec, which would make a later delta look like zero.
 	quotaCurrent := resourceRequirementsFromValues(liveContainerCurrent(pod, containerRec))
-	if err := tryReserveQuota(p.Checks, quotaCurrent, target); err != nil {
+	if err := tryReserveQuotaForPod(p.Checks, pod, containerRec.Name, r.inPlacePodLevelResources(), quotaCurrent, target); err != nil {
 		reason := "quota/limitrange violation: " + err.Error()
 		logger.Info("Skipping resize: "+reason,
 			"pod", pod.Name, "container", containerRec.Name)
@@ -1140,7 +1140,7 @@ func (r *AttunePolicyReconciler) resizeContainer(
 	keepQuota := false
 	defer func() {
 		if !keepQuota {
-			refundQuota(p.Checks, quotaCurrent, target)
+			refundQuotaForPod(p.Checks, pod, containerRec.Name, r.inPlacePodLevelResources(), quotaCurrent, target)
 		}
 	}()
 
@@ -2156,7 +2156,7 @@ func (r *AttunePolicyReconciler) shouldSkipResize(
 			(checks.quotaListErr != nil || checks.limitRangeListErr != nil)
 		var quotaErr error
 		if !listUnavailable {
-			quotaErr = checkQuotaCompatibilityFromLists(checks.limitRanges, checks.quotas, currentRes, target)
+			quotaErr = checkQuotaForPod(checks.limitRanges, checks.quotas, pod, containerRec.Name, r.inPlacePodLevelResources(), currentRes, target)
 		}
 		checks.quotaMu.Unlock()
 		if listUnavailable {
@@ -2166,7 +2166,7 @@ func (r *AttunePolicyReconciler) shouldSkipResize(
 			return true, "quota/limitrange violation: " + quotaErr.Error()
 		}
 	} else {
-		if err := r.checkQuotaCompatibility(ctx, pod.Namespace, currentRes, target); err != nil {
+		if err := r.checkQuotaCompatibility(ctx, pod.Namespace, pod, containerRec.Name, currentRes, target); err != nil {
 			return true, "quota/limitrange violation: " + err.Error()
 		}
 	}

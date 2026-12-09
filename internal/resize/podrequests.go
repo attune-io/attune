@@ -41,6 +41,17 @@ func PodRequestTotals(pod *corev1.Pod) (cpuMilli, memBytes int64) {
 	return reqs.Cpu().MilliValue(), reqs.Memory().Value()
 }
 
+// PodLimitTotals returns the pod's effective CPU (millicores) and memory
+// (bytes) limits, using the same init, sidecar, and overhead rules as
+// PodRequestTotals.
+func PodLimitTotals(pod *corev1.Pod) (cpuMilli, memBytes int64) {
+	if pod == nil {
+		return 0, 0
+	}
+	lims := resourcehelper.PodLimits(pod, resourcehelper.PodResourcesOptions{})
+	return lims.Cpu().MilliValue(), lims.Memory().Value()
+}
+
 // PlannedPod returns a copy of pod as a resize of container to target would
 // leave it, the shape PodResizer writes: target merged into the container
 // (MergeResources, so a resource the target omits keeps its value) and, when

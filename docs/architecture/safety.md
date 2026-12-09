@@ -202,11 +202,14 @@ Before executing a resize, the controller performs two checks:
    CPU or memory request would fall below the minimum or exceed the maximum
    defined in any LimitRange in the namespace, the resize is skipped.
 
-2. **ResourceQuota**: Checks aggregate namespace headroom. If the resize
-   would increase CPU or memory requests beyond the remaining headroom
-   (`hard - used`) in any ResourceQuota, the resize is skipped.
-   Headroom uses `requests.cpu` / `requests.memory` when those names are
-   set, or the `cpu` / `memory` aliases when a quota uses the short names.
+2. **ResourceQuota**: Checks aggregate namespace headroom. The increase
+   is the change in the pod's quota charge (the larger of the regular
+   init containers and the sum of the running containers, plus
+   overhead), not one container's request by itself. A quota whose
+   scopes do not match the pod is ignored. If that charge would pass
+   `hard - used`, the resize is skipped. Headroom uses `requests.cpu` /
+   `requests.memory` when those names are set, or the `cpu` / `memory`
+   aliases when a quota uses the short names.
 
 If listing ResourceQuotas or LimitRanges fails (for example missing
 `list`/`watch` RBAC), request increases fail closed and are skipped.

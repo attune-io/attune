@@ -1118,7 +1118,7 @@ func (r *AttunePolicyReconciler) setDegradedCondition(policy *attunev1alpha1.Att
 
 // checkQuotaCompatibility verifies that the target resources don't violate
 // LimitRange or ResourceQuota constraints in the namespace.
-func (r *AttunePolicyReconciler) checkQuotaCompatibility(ctx context.Context, namespace string, currentResources, target corev1.ResourceRequirements) error {
+func (r *AttunePolicyReconciler) checkQuotaCompatibility(ctx context.Context, namespace string, pod *corev1.Pod, container string, currentResources, target corev1.ResourceRequirements) error {
 	logger := log.FromContext(ctx)
 	requestIncrease := resourcesIncreaseRequests(currentResources, target)
 	limitIncrease := resourcesIncreaseLimits(currentResources, target)
@@ -1140,13 +1140,30 @@ func (r *AttunePolicyReconciler) checkQuotaCompatibility(ctx context.Context, na
 		}
 	}
 
-	return checkQuotaCompatibilityFromLists(limitRangeList.Items, quotaList.Items, currentResources, target)
+	return checkQuotaForPod(limitRangeList.Items, quotaList.Items, pod, container, r.inPlacePodLevelResources(), currentResources, target)
 }
 
-// checkQuotaCompatibilityFromLists validates that the target resources respect
-// pre-fetched LimitRange and ResourceQuota constraints. This avoids redundant
-// API calls when multiple pods are checked in the same namespace.
-func checkQuotaCompatibilityFromLists(limitRanges []corev1.LimitRange, quotas []corev1.ResourceQuota, currentResources, target corev1.ResourceRequirements) error {
+// checkQuotaForPod validates pre-fetched LimitRange and ResourceQuota
+// constraints. LimitRange stays per container. ResourceQuota uses the
+// change in the pod's quota charge, and skips a quota whose scopes do
+// not match the pod. A nil pod keeps the single-container delta.
+func checkQuotaForPod(limitRanges []corev1.LimitRange, quotas []corev1.ResourceQuota, pod *corev1.Pod, container string, inPlace bool, currentResources, target corev1.ResourceRequirements) error {
+	if err := checkLimitRangeTargets(limitRanges, target); err != nil {
+		return err
+	}
+	cpu, mem, cpuLim, memLim := quotaIncreaseForPod(pod, container, inPlace, currentResources, target)
+	for _, quota := range quotas {
+		if pod != nil && !quotaAppliesToPod(quota, pod) {
+			continue
+		}
+		if err := checkQuotaHeadroomAmounts(quota, cpu, mem, cpuLim, memLim); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkLimitRangeTargets(limitRanges []corev1.LimitRange, target corev1.ResourceRequirements) error {
 	for _, lr := range limitRanges {
 		for _, item := range lr.Spec.Limits {
 			if item.Type != corev1.LimitTypeContainer {
@@ -1189,22 +1206,17 @@ func checkQuotaCompatibilityFromLists(limitRanges []corev1.LimitRange, quotas []
 			}
 		}
 	}
-
-	for _, quota := range quotas {
-		if err := checkQuotaHeadroom(quota, currentResources, target); err != nil {
-			return err
-		}
-	}
-
 	return nil
 }
 
 // checkQuotaHeadroom verifies that the increase from current to target
 // resources fits within the remaining headroom of a ResourceQuota.
 func checkQuotaHeadroom(quota corev1.ResourceQuota, current, target corev1.ResourceRequirements) error {
-	cpuDelta := target.Requests.Cpu().MilliValue() - current.Requests.Cpu().MilliValue()
-	memDelta := target.Requests.Memory().Value() - current.Requests.Memory().Value()
+	cpu, mem, cpuLim, memLim := positiveQuotaDeltas(current, target)
+	return checkQuotaHeadroomAmounts(quota, cpu, mem, cpuLim, memLim)
+}
 
+func checkQuotaHeadroomAmounts(quota corev1.ResourceQuota, cpuDelta, memDelta, cpuLimDelta, memLimDelta int64) error {
 	if cpuDelta > 0 {
 		if hardCPU, usedCPU, ok := quotaHardUsed(quota, corev1.ResourceRequestsCPU, corev1.ResourceCPU); ok {
 			headroom := hardCPU.MilliValue() - usedCPU.MilliValue()
@@ -1227,36 +1239,192 @@ func checkQuotaHeadroom(quota corev1.ResourceQuota, current, target corev1.Resou
 		}
 	}
 
-	if target.Limits != nil {
-		cpuLimDelta := target.Limits.Cpu().MilliValue() - current.Limits.Cpu().MilliValue()
-		memLimDelta := target.Limits.Memory().Value() - current.Limits.Memory().Value()
-		if cpuLimDelta > 0 {
-			hardCPU, hasHard := quota.Status.Hard[corev1.ResourceLimitsCPU]
-			usedCPU, hasUsed := quota.Status.Used[corev1.ResourceLimitsCPU]
-			if hasHard && hasUsed {
-				headroom := hardCPU.MilliValue() - usedCPU.MilliValue()
-				if cpuLimDelta > headroom {
-					return fmt.Errorf("CPU limit increase of %dm would exceed ResourceQuota %s (headroom: %dm)",
-						cpuLimDelta, quota.Name, headroom)
-				}
-			}
-		}
-		if memLimDelta > 0 {
-			hardMem, hasHard := quota.Status.Hard[corev1.ResourceLimitsMemory]
-			usedMem, hasUsed := quota.Status.Used[corev1.ResourceLimitsMemory]
-			if hasHard && hasUsed {
-				headroom := hardMem.Value() - usedMem.Value()
-				if memLimDelta > headroom {
-					return fmt.Errorf("memory limit increase of %s would exceed ResourceQuota %s (headroom: %s)",
-						resource.NewQuantity(memLimDelta, resource.BinarySI).String(),
-						quota.Name,
-						resource.NewQuantity(headroom, resource.BinarySI).String())
-				}
+	if cpuLimDelta > 0 {
+		hardCPU, hasHard := quota.Status.Hard[corev1.ResourceLimitsCPU]
+		usedCPU, hasUsed := quota.Status.Used[corev1.ResourceLimitsCPU]
+		if hasHard && hasUsed {
+			headroom := hardCPU.MilliValue() - usedCPU.MilliValue()
+			if cpuLimDelta > headroom {
+				return fmt.Errorf("CPU limit increase of %dm would exceed ResourceQuota %s (headroom: %dm)",
+					cpuLimDelta, quota.Name, headroom)
 			}
 		}
 	}
-
+	if memLimDelta > 0 {
+		hardMem, hasHard := quota.Status.Hard[corev1.ResourceLimitsMemory]
+		usedMem, hasUsed := quota.Status.Used[corev1.ResourceLimitsMemory]
+		if hasHard && hasUsed {
+			headroom := hardMem.Value() - usedMem.Value()
+			if memLimDelta > headroom {
+				return fmt.Errorf("memory limit increase of %s would exceed ResourceQuota %s (headroom: %s)",
+					resource.NewQuantity(memLimDelta, resource.BinarySI).String(),
+					quota.Name,
+					resource.NewQuantity(headroom, resource.BinarySI).String())
+			}
+		}
+	}
 	return nil
+}
+
+// quotaIncreaseForPod is the positive change in the pod's quota charge.
+// A nil pod uses the single container's request and limit increase.
+// Decreases stay zero so a reservation does not free quota the
+// apiserver still counts.
+func quotaIncreaseForPod(pod *corev1.Pod, container string, inPlace bool, current, target corev1.ResourceRequirements) (cpuMilli, memBytes, cpuLimMilli, memLimBytes int64) {
+	if pod == nil || container == "" {
+		return positiveQuotaDeltas(current, target)
+	}
+	planned := resize.PlannedPod(pod, container, target, inPlace)
+	liveCPU, liveMem := resize.PodRequestTotals(pod)
+	planCPU, planMem := resize.PodRequestTotals(planned)
+	liveLimCPU, liveLimMem := resize.PodLimitTotals(pod)
+	planLimCPU, planLimMem := resize.PodLimitTotals(planned)
+	if d := planCPU - liveCPU; d > 0 {
+		cpuMilli = d
+	}
+	if d := planMem - liveMem; d > 0 {
+		memBytes = d
+	}
+	if d := planLimCPU - liveLimCPU; d > 0 {
+		cpuLimMilli = d
+	}
+	if d := planLimMem - liveLimMem; d > 0 {
+		memLimBytes = d
+	}
+	return cpuMilli, memBytes, cpuLimMilli, memLimBytes
+}
+
+// quotaAppliesToPod reports whether a ResourceQuota charges this pod.
+// An empty scope list matches every pod. Terminating, NotTerminating,
+// BestEffort, NotBestEffort, and PriorityClass are matched. An unknown
+// scope still matches, so the quota is not ignored.
+func quotaAppliesToPod(quota corev1.ResourceQuota, pod *corev1.Pod) bool {
+	if pod == nil {
+		return true
+	}
+	for _, scope := range quota.Spec.Scopes {
+		if !podMatchesQuotaScope(scope, pod) {
+			return false
+		}
+	}
+	if quota.Spec.ScopeSelector != nil {
+		for _, expr := range quota.Spec.ScopeSelector.MatchExpressions {
+			if !podMatchesScopeExpression(expr, pod) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func podMatchesQuotaScope(scope corev1.ResourceQuotaScope, pod *corev1.Pod) bool {
+	switch scope {
+	case corev1.ResourceQuotaScopeTerminating:
+		return pod.Spec.ActiveDeadlineSeconds != nil
+	case corev1.ResourceQuotaScopeNotTerminating:
+		return pod.Spec.ActiveDeadlineSeconds == nil
+	case corev1.ResourceQuotaScopeBestEffort:
+		return podIsBestEffort(pod)
+	case corev1.ResourceQuotaScopeNotBestEffort:
+		return !podIsBestEffort(pod)
+	case corev1.ResourceQuotaScopePriorityClass:
+		return pod.Spec.PriorityClassName != ""
+	default:
+		return true
+	}
+}
+
+func podMatchesScopeExpression(expr corev1.ScopedResourceSelectorRequirement, pod *corev1.Pod) bool {
+	switch expr.ScopeName {
+	case corev1.ResourceQuotaScopeTerminating:
+		return matchBoolScope(expr, pod.Spec.ActiveDeadlineSeconds != nil)
+	case corev1.ResourceQuotaScopeNotTerminating:
+		return matchBoolScope(expr, pod.Spec.ActiveDeadlineSeconds == nil)
+	case corev1.ResourceQuotaScopeBestEffort:
+		return matchBoolScope(expr, podIsBestEffort(pod))
+	case corev1.ResourceQuotaScopeNotBestEffort:
+		return matchBoolScope(expr, !podIsBestEffort(pod))
+	case corev1.ResourceQuotaScopePriorityClass:
+		return matchStringScope(expr, pod.Spec.PriorityClassName)
+	default:
+		return true
+	}
+}
+
+func matchBoolScope(expr corev1.ScopedResourceSelectorRequirement, ok bool) bool {
+	switch expr.Operator {
+	case corev1.ScopeSelectorOpExists:
+		return ok
+	case corev1.ScopeSelectorOpDoesNotExist:
+		return !ok
+	case corev1.ScopeSelectorOpIn:
+		for _, v := range expr.Values {
+			if (v == "true" && ok) || (v == "false" && !ok) {
+				return true
+			}
+		}
+		return false
+	default:
+		return true
+	}
+}
+
+func matchStringScope(expr corev1.ScopedResourceSelectorRequirement, value string) bool {
+	switch expr.Operator {
+	case corev1.ScopeSelectorOpIn:
+		for _, v := range expr.Values {
+			if v == value {
+				return true
+			}
+		}
+		return false
+	case corev1.ScopeSelectorOpNotIn:
+		for _, v := range expr.Values {
+			if v == value {
+				return false
+			}
+		}
+		return true
+	case corev1.ScopeSelectorOpExists:
+		return value != ""
+	case corev1.ScopeSelectorOpDoesNotExist:
+		return value == ""
+	default:
+		return true
+	}
+}
+
+func podIsBestEffort(pod *corev1.Pod) bool {
+	check := func(c corev1.Container) bool {
+		return containerHasCPUOrMemory(c.Resources)
+	}
+	for _, c := range pod.Spec.InitContainers {
+		if check(c) {
+			return false
+		}
+	}
+	for _, c := range pod.Spec.Containers {
+		if check(c) {
+			return false
+		}
+	}
+	return true
+}
+
+func containerHasCPUOrMemory(res corev1.ResourceRequirements) bool {
+	if q, ok := res.Requests[corev1.ResourceCPU]; ok && !q.IsZero() {
+		return true
+	}
+	if q, ok := res.Requests[corev1.ResourceMemory]; ok && !q.IsZero() {
+		return true
+	}
+	if q, ok := res.Limits[corev1.ResourceCPU]; ok && !q.IsZero() {
+		return true
+	}
+	if q, ok := res.Limits[corev1.ResourceMemory]; ok && !q.IsZero() {
+		return true
+	}
+	return false
 }
 
 // quotaHardUsed resolves a ResourceQuota hard/used pair, preferring the
@@ -1344,28 +1512,48 @@ func addQuotaUsed(used corev1.ResourceList, preferred, alias corev1.ResourceName
 // apply in this cycle already consumed the headroom. Call refundQuota
 // with the same resources when that resize does not stay applied.
 func tryReserveQuota(checks *resizePreChecks, current, target corev1.ResourceRequirements) error {
+	return tryReserveQuotaForPod(checks, nil, "", false, current, target)
+}
+
+// tryReserveQuotaForPod reserves the change in the pod's quota charge.
+// A nil pod reserves the single-container increase.
+func tryReserveQuotaForPod(checks *resizePreChecks, pod *corev1.Pod, container string, inPlace bool, current, target corev1.ResourceRequirements) error {
 	if checks == nil {
 		return nil
 	}
 	checks.quotaMu.Lock()
 	defer checks.quotaMu.Unlock()
-	if err := checkQuotaCompatibilityFromLists(checks.limitRanges, checks.quotas, current, target); err != nil {
+	if err := checkQuotaForPod(checks.limitRanges, checks.quotas, pod, container, inPlace, current, target); err != nil {
 		return err
 	}
-	cpu, mem, cpuLim, memLim := positiveQuotaDeltas(current, target)
-	applyQuotaUsedDelta(checks.quotas, cpu, mem, cpuLim, memLim)
+	cpu, mem, cpuLim, memLim := quotaIncreaseForPod(pod, container, inPlace, current, target)
+	applyQuotaUsedDeltaForPod(checks.quotas, pod, cpu, mem, cpuLim, memLim)
 	return nil
 }
 
 // refundQuota removes a reservation made by tryReserveQuota.
 func refundQuota(checks *resizePreChecks, current, target corev1.ResourceRequirements) {
+	refundQuotaForPod(checks, nil, "", false, current, target)
+}
+
+// refundQuotaForPod removes a reservation made by tryReserveQuotaForPod.
+func refundQuotaForPod(checks *resizePreChecks, pod *corev1.Pod, container string, inPlace bool, current, target corev1.ResourceRequirements) {
 	if checks == nil {
 		return
 	}
 	checks.quotaMu.Lock()
 	defer checks.quotaMu.Unlock()
-	cpu, mem, cpuLim, memLim := positiveQuotaDeltas(current, target)
-	applyQuotaUsedDelta(checks.quotas, -cpu, -mem, -cpuLim, -memLim)
+	cpu, mem, cpuLim, memLim := quotaIncreaseForPod(pod, container, inPlace, current, target)
+	applyQuotaUsedDeltaForPod(checks.quotas, pod, -cpu, -mem, -cpuLim, -memLim)
+}
+
+func applyQuotaUsedDeltaForPod(quotas []corev1.ResourceQuota, pod *corev1.Pod, cpuMilli, memBytes, cpuLimMilli, memLimBytes int64) {
+	for i := range quotas {
+		if pod != nil && !quotaAppliesToPod(quotas[i], pod) {
+			continue
+		}
+		applyQuotaUsedDelta(quotas[i:i+1], cpuMilli, memBytes, cpuLimMilli, memLimBytes)
+	}
 }
 
 // resourcesIncreaseRequests reports whether target raises CPU or memory
@@ -1626,6 +1814,7 @@ func (r *AttunePolicyReconciler) newSafetyMonitor(logger logr.Logger, collector 
 
 func (r *AttunePolicyReconciler) newSafetyMonitorIn(ctx context.Context, logger logr.Logger, policy *attunev1alpha1.AttunePolicy, collector rsmetrics.MetricsCollector, guardrails ...[]attunev1alpha1.SLOGuardrail) *safety.Monitor {
 	monitor := safety.NewMonitor(r.Clientset, logger)
+	monitor.AllowInPlaceMemoryDecrease = r.AllowInPlaceMemoryLimitDecrease
 	if tc, ok := collector.(safety.ThrottleChecker); ok {
 		// RateLimitedCollector always satisfies ThrottleChecker, but the
 		// inner collector may not support throttle queries (e.g. Datadog,

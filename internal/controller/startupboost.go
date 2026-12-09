@@ -340,7 +340,7 @@ func (r *AttunePolicyReconciler) applyStartupBoosts(
 						continue
 					}
 					quotaCurrent := resourceRequirementsFromValues(liveContainerCurrent(pod, boostRec))
-					if err := tryReserveQuota(checks, quotaCurrent, boostTarget); err != nil {
+					if err := tryReserveQuotaForPod(checks, pod, c.Name, r.inPlacePodLevelResources(), quotaCurrent, boostTarget); err != nil {
 						logger.Info("Skipping startup boost: quota/limitrange violation: "+err.Error(),
 							"pod", pod.Name, "container", c.Name,
 							"boostedCPU", boostedCPU.String())
@@ -351,7 +351,7 @@ func (r *AttunePolicyReconciler) applyStartupBoosts(
 						// A non-nil pod means ResizePod rejected the write.
 						// A nil pod means the write landed and the re-fetch failed.
 						if refreshed != nil {
-							refundQuota(checks, quotaCurrent, boostTarget)
+							refundQuotaForPod(checks, pod, c.Name, r.inPlacePodLevelResources(), quotaCurrent, boostTarget)
 						}
 						operatormetrics.StartupBoostTotal.WithLabelValues(pod.Namespace, rec.Workload, "failed").Inc()
 						logger.Error(err, "Failed to apply startup CPU boost",
@@ -468,7 +468,7 @@ func (r *AttunePolicyReconciler) applyStartupBoosts(
 						continue
 					}
 					quotaCurrent := resourceRequirementsFromValues(liveContainerCurrent(pod, expireRec))
-					if err := tryReserveQuota(checks, quotaCurrent, expireTarget); err != nil {
+					if err := tryReserveQuotaForPod(checks, pod, c.Name, r.inPlacePodLevelResources(), quotaCurrent, expireTarget); err != nil {
 						logger.Info("Skipping boost expiry reduction: quota/limitrange violation: "+err.Error(),
 							"pod", pod.Name, "container", c.Name,
 							"targetCPU", recCPU.request.String())
@@ -478,7 +478,7 @@ func (r *AttunePolicyReconciler) applyStartupBoosts(
 					refreshed, err := r.boostResizeAndRefetch(ctx, resizer, pod, c.Name, expireTarget)
 					if err != nil {
 						if refreshed != nil {
-							refundQuota(checks, quotaCurrent, expireTarget)
+							refundQuotaForPod(checks, pod, c.Name, r.inPlacePodLevelResources(), quotaCurrent, expireTarget)
 						}
 						operatormetrics.StartupBoostTotal.WithLabelValues(pod.Namespace, rec.Workload, "failed").Inc()
 						logger.Error(err, "Failed to reduce startup boost",

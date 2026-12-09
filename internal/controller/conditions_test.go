@@ -557,7 +557,7 @@ func TestCheckQuotaCompatibility_NoLimitRange(t *testing.T) {
 			corev1.ResourceMemory: resource.MustParse("256Mi"),
 		},
 	}
-	err := r.checkQuotaCompatibility(context.Background(), "default", zeroCurrent, target)
+	err := r.checkQuotaCompatibility(context.Background(), "default", nil, "", zeroCurrent, target)
 	assert.NoError(t, err)
 }
 
@@ -586,7 +586,7 @@ func TestCheckQuotaCompatibility_BelowMinimum(t *testing.T) {
 			corev1.ResourceMemory: resource.MustParse("256Mi"),
 		},
 	}
-	err := r.checkQuotaCompatibility(context.Background(), "default", zeroCurrent, target)
+	err := r.checkQuotaCompatibility(context.Background(), "default", nil, "", zeroCurrent, target)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "below LimitRange minimum")
 }
@@ -616,7 +616,7 @@ func TestCheckQuotaCompatibility_AboveMaximum(t *testing.T) {
 			corev1.ResourceMemory: resource.MustParse("2Gi"),
 		},
 	}
-	err := r.checkQuotaCompatibility(context.Background(), "default", zeroCurrent, target)
+	err := r.checkQuotaCompatibility(context.Background(), "default", nil, "", zeroCurrent, target)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "exceeds LimitRange maximum")
 }
@@ -646,7 +646,7 @@ func TestCheckQuotaCompatibility_MemoryBelowMinimum(t *testing.T) {
 			corev1.ResourceMemory: resource.MustParse("64Mi"),
 		},
 	}
-	err := r.checkQuotaCompatibility(context.Background(), "default", zeroCurrent, target)
+	err := r.checkQuotaCompatibility(context.Background(), "default", nil, "", zeroCurrent, target)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "memory request")
 	assert.Contains(t, err.Error(), "below LimitRange minimum")
@@ -677,7 +677,7 @@ func TestCheckQuotaCompatibility_CPUAboveMaximum(t *testing.T) {
 			corev1.ResourceMemory: resource.MustParse("256Mi"),
 		},
 	}
-	err := r.checkQuotaCompatibility(context.Background(), "default", zeroCurrent, target)
+	err := r.checkQuotaCompatibility(context.Background(), "default", nil, "", zeroCurrent, target)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "CPU request")
 	assert.Contains(t, err.Error(), "exceeds LimitRange maximum")
@@ -715,7 +715,7 @@ func TestCheckQuotaCompatibility_QuotaExceeded(t *testing.T) {
 		},
 	}
 	// Increase is 400m, but headroom is only 200m (4000m - 3800m).
-	err := r.checkQuotaCompatibility(context.Background(), "default", current, target)
+	err := r.checkQuotaCompatibility(context.Background(), "default", nil, "", current, target)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "exceed ResourceQuota")
 }
@@ -750,7 +750,7 @@ func TestCheckQuotaCompatibility_QuotaWithHeadroom(t *testing.T) {
 		},
 	}
 	// Increase is 400m, headroom is 2000m. Should pass.
-	err := r.checkQuotaCompatibility(context.Background(), "default", current, target)
+	err := r.checkQuotaCompatibility(context.Background(), "default", nil, "", current, target)
 	assert.NoError(t, err)
 }
 
@@ -784,7 +784,7 @@ func TestCheckQuotaCompatibility_DecreaseAlwaysPasses(t *testing.T) {
 		},
 	}
 	// Decrease never exceeds quota.
-	err := r.checkQuotaCompatibility(context.Background(), "default", current, target)
+	err := r.checkQuotaCompatibility(context.Background(), "default", nil, "", current, target)
 	assert.NoError(t, err)
 }
 
@@ -818,7 +818,7 @@ func TestCheckQuotaCompatibility_MemoryQuotaExceeded(t *testing.T) {
 		},
 	}
 	// Increase is 256Mi, but headroom is only ~148Mi (2Gi - 1900Mi).
-	err := r.checkQuotaCompatibility(context.Background(), "default", current, target)
+	err := r.checkQuotaCompatibility(context.Background(), "default", nil, "", current, target)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "exceed ResourceQuota")
 }
@@ -972,7 +972,7 @@ func TestCheckQuotaCompatibility_LimitsAboveMaximum(t *testing.T) {
 			corev1.ResourceMemory: resource.MustParse("3Gi"),
 		},
 	}
-	err := r.checkQuotaCompatibility(context.Background(), "default", zeroCurrent, target)
+	err := r.checkQuotaCompatibility(context.Background(), "default", nil, "", zeroCurrent, target)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "limit")
 	assert.Contains(t, err.Error(), "exceeds LimitRange maximum")
@@ -1009,7 +1009,7 @@ func TestCheckQuotaCompatibility_MemoryLimitAboveMaximum(t *testing.T) {
 			corev1.ResourceMemory: resource.MustParse("4Gi"),
 		},
 	}
-	err := r.checkQuotaCompatibility(context.Background(), "default", zeroCurrent, target)
+	err := r.checkQuotaCompatibility(context.Background(), "default", nil, "", zeroCurrent, target)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "memory limit")
 	assert.Contains(t, err.Error(), "exceeds LimitRange maximum")
@@ -1690,7 +1690,7 @@ func TestCheckQuotaCompatibility_ListError(t *testing.T) {
 			r := NewAttunePolicyReconciler()
 			r.Client = c
 
-			got := r.checkQuotaCompatibility(context.Background(), "default", tt.current, tt.target)
+			got := r.checkQuotaCompatibility(context.Background(), "default", nil, "", tt.current, tt.target)
 			if !tt.wantErr {
 				assert.NoError(t, got)
 				return

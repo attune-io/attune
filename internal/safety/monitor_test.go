@@ -772,6 +772,62 @@ func TestRevertPod_MemoryLimitClampedOnV133(t *testing.T) {
 	t.Fatal("UpdateResize should have been called")
 }
 
+func TestRevertPod_MemoryLimitDecreaseOnV134(t *testing.T) {
+	original := corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("500m"),
+			corev1.ResourceMemory: resource.MustParse("256Mi"),
+		},
+		Limits: corev1.ResourceList{
+			corev1.ResourceMemory: resource.MustParse("256Mi"),
+		},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-pod",
+			Namespace: "default",
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{
+				Name: "app",
+				Resources: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("750m"),
+						corev1.ResourceMemory: resource.MustParse("512Mi"),
+					},
+					Limits: corev1.ResourceList{
+						corev1.ResourceMemory: resource.MustParse("512Mi"),
+					},
+				},
+			}},
+		},
+	}
+
+	clientset := fake.NewSimpleClientset(pod)
+	monitor := NewMonitor(clientset, testr.New(t))
+	monitor.AllowInPlaceMemoryDecrease = true
+
+	err := monitor.RevertPod(context.Background(), ResizeRecord{
+		PodName:           "test-pod",
+		Namespace:         "default",
+		Container:         "app",
+		OriginalResources: original,
+		ResizedAt:         time.Now().Add(-1 * time.Minute),
+	})
+	require.NoError(t, err)
+
+	for _, a := range clientset.Actions() {
+		if a.GetVerb() == "update" && a.GetSubresource() == "resize" {
+			updated := a.(k8stesting.UpdateAction).GetObject().(*corev1.Pod)
+			memLim := updated.Spec.Containers[0].Resources.Limits[corev1.ResourceMemory]
+			assert.True(t, memLim.Equal(resource.MustParse("256Mi")),
+				"memory limit should return to 256Mi, got %s", memLim.String())
+			return
+		}
+	}
+	t.Fatal("UpdateResize should have been called")
+}
+
 func TestRevertPod_GuaranteedQoSPreservedOnMemoryClamp(t *testing.T) {
 	// When a Guaranteed pod (requests == limits) is reverted and the memory
 	// limit is clamped (cannot decrease on K8s v1.33+), the memory request

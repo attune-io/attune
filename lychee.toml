@@ -20,6 +20,8 @@ exclude = [
   "kind\\.sigs\\.k8s\\.io",
   # kubernetes.io blog intermittently fails connect from GHA (PR #572 Link Check).
   "kubernetes\\.io/blog",
+  # NIST CMVP returns 503 or 404 to link checkers. The certificate page is real.
+  "csrc\\.nist\\.gov",
 ]
 exclude_loopback = true
 max_concurrency = 8

@@ -767,7 +767,7 @@ See the [startup boost guide](../guides/startup-boost.md) for details.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `burstSensitivity` | string | `"0.1"` | Controls how much burst detection inflates the recommendation. Multiplied by log2(burstMagnitude). Default `"0.1"` gives ~20% boost for magnitude 4, ~30% for 8, ~40% for 16. Set `"0"` to disable burst boost entirely. |
+| `burstSensitivity` | string | `"0.1"` | Controls how much burst detection inflates the recommendation. Multiplied by log2(burstMagnitude). Default `"0.1"` gives ~20% boost for magnitude 4, ~30% for 8, ~40% for 16. Set `"0"` to disable burst boost entirely. Must be >= 0 and <= 1.0. |
 
 ### Usage surge
 
