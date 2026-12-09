@@ -75,7 +75,7 @@ func (sm *safetyLifecycleSM) reset() {
 
 func (sm *safetyLifecycleSM) Check(t *rapid.T) {
 	t.Helper()
-	in := safetyLifecycleInput(sm.policy, sm.pod, sm.now, smObservation)
+	in := (&AttunePolicyReconciler{}).safetyLifecycleInput(sm.policy, sm.pod, sm.now, smObservation)
 	phase := lifecycle.Classify(in)
 	switch phase {
 	case lifecycle.Idle:

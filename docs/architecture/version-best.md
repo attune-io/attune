@@ -33,7 +33,7 @@ Attune requires Kubernetes 1.32+ because in-place pod resize (`pods/resize`, KEP
 | `resize.AllowsInPlaceMemoryLimitDecrease` + `parseK8sMajorMinor` in `internal/resize/engine.go` | GitVersion >= 1.34 means skip the 1.33 memory-limit clamp |
 | `cmd/manager/main.go` | `Discovery().ServerVersion()` at startup; writes `reconciler.AllowInPlaceMemoryLimitDecrease` |
 | `AttunePolicyReconciler.AllowInPlaceMemoryLimitDecrease` | Copied onto `PodResizer` and `ResolveAppliedTarget` |
-| `safety/monitor.go` | Reverts always pass `AllowInPlaceMemoryDecrease: false` (safer 1.33 clamp) |
+| `safety/monitor.go` | Revert uses `AllowInPlaceMemoryDecrease` from the cluster version. False on 1.33 keeps the clamp. True on 1.34+ restores a lower original memory limit. |
 | `cmd/kubectl-attune/doctor.go` | `classifyKubernetesVersion` (min 1.32) and `hasPodsResizeSubresource` |
 | `TestE2E_MemoryLimitDecrease_VersionAware` | Go E2E already branches on `AllowsInPlaceMemoryLimitDecrease(gitVersion)` |
 
@@ -914,7 +914,7 @@ No Helm value is required. If we need an emergency off switch later, add a manag
 | Alpha preemption accidentally shipped | Low | Hooks stay false; no product code in this series |
 | 1.38 claimed without an image | Low | Explicit "add when k3s/kind ships" |
 
-Safety revert keeps `AllowInPlaceMemoryDecrease: false` (1.33 clamp). Envelope is not reverted in v1 (still a valid upper bound).
+Safety revert uses the same in-place memory-limit flag as live resize. On 1.33 the clamp stays. On 1.34 and newer a revert can restore a lower original limit. Envelope is not reverted in v1 (still a valid upper bound).
 
 ---
 

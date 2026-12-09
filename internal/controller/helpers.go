@@ -1626,6 +1626,7 @@ func (r *AttunePolicyReconciler) newSafetyMonitor(logger logr.Logger, collector 
 
 func (r *AttunePolicyReconciler) newSafetyMonitorIn(ctx context.Context, logger logr.Logger, policy *attunev1alpha1.AttunePolicy, collector rsmetrics.MetricsCollector, guardrails ...[]attunev1alpha1.SLOGuardrail) *safety.Monitor {
 	monitor := safety.NewMonitor(r.Clientset, logger)
+	monitor.AllowInPlaceMemoryDecrease = r.AllowInPlaceMemoryLimitDecrease
 	if tc, ok := collector.(safety.ThrottleChecker); ok {
 		// RateLimitedCollector always satisfies ThrottleChecker, but the
 		// inner collector may not support throttle queries (e.g. Datadog,

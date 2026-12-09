@@ -139,6 +139,11 @@ type Monitor struct {
 	sloSkipped   []string
 	sloEmpty     []string
 	sloSampled   []string
+	// AllowInPlaceMemoryDecrease is true on Kubernetes 1.34 and newer,
+	// where a live memory limit decrease is allowed. False keeps the
+	// 1.33 clamp so a revert that would lower a NotRequired memory
+	// limit still succeeds.
+	AllowInPlaceMemoryDecrease bool
 }
 
 type sloMemoEntry struct {
@@ -617,22 +622,16 @@ func (m *Monitor) RevertPod(ctx context.Context, record ResizeRecord) error {
 		}
 
 		updated := pod.DeepCopy()
-		// Apply the K8s v1.33 memory limit clamp: memory limits cannot be
-		// decreased in-place when the resize policy is NotRequired. Without
-		// this, reverts that lower the memory limit are rejected by the API
-		// server on v1.33 clusters.
-		// Reverts restore previous (often lower) memory limits. On clusters
-		// that still reject live decreases, clamp so the revert can succeed.
-		// Monitor does not know cluster version; pass false to keep the
-		// safer clamp path (same as before 1.34). Controllers on 1.34+ that
-		// unclamp apply may still need clamp on revert if original is lower.
-		// Same clamp + Guaranteed raise as appliedRevertTarget / live apply.
-		// Reverts often lower memory; allowInPlace=false keeps the 1.33 clamp.
+		// On Kubernetes 1.33, memory limits cannot decrease in-place when
+		// the resize policy is NotRequired. AllowInPlaceMemoryDecrease
+		// is false there, so the revert keeps the higher limit and can
+		// succeed. On 1.34 and newer the same flag is true and the
+		// original lower limit is restored.
 		revertTarget, revertMeta := resize.ResolveAppliedTarget(resize.ResolveInput{
 			Target:                     record.OriginalResources,
 			Pod:                        pod,
 			Container:                  record.Container,
-			AllowInPlaceMemoryDecrease: false,
+			AllowInPlaceMemoryDecrease: m.AllowInPlaceMemoryDecrease,
 		})
 		if revertMeta.GuaranteedRequestRaised {
 			m.logger.Info("Memory request raised to match clamped limit for Guaranteed QoS revert",
