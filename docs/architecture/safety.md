@@ -205,11 +205,16 @@ Before executing a resize, the controller performs two checks:
 2. **ResourceQuota**: Checks aggregate namespace headroom. The increase
    is the change in the pod's quota charge (the larger of the regular
    init containers and the sum of the running containers, plus
-   overhead), not one container's request by itself. A quota whose
-   scopes do not match the pod is ignored. If that charge would pass
-   `hard - used`, the resize is skipped. Headroom uses `requests.cpu` /
-   `requests.memory` when those names are set, or the `cpu` / `memory`
-   aliases when a quota uses the short names.
+   overhead), not one container's request by itself. Scopes are matched
+   against that planned pod, including `NotIn`. A
+   `CrossNamespacePodAffinity` quota matches only a pod whose affinity
+   or anti-affinity names another namespace. A
+   `VolumeAttributesClass` quota is not applied to pods. If the charge
+   would pass `hard - used`, the resize is skipped. A resize that does
+   not stay applied releases the charge recorded before the apply, not
+   a delta recomputed from the updated pod. Headroom uses
+   `requests.cpu` / `requests.memory` when those names are set, or the
+   `cpu` / `memory` aliases when a quota uses the short names.
 
 If listing ResourceQuotas or LimitRanges fails (for example missing
 `list`/`watch` RBAC), request increases fail closed and are skipped.

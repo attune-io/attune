@@ -1125,10 +1125,12 @@ func (r *AttunePolicyReconciler) resizeContainer(
 			containerRec.Name, pod.Name, restartResources)
 	}
 
-	// Snapshot before ResizePod. A successful persist replaces *pod with
-	// the resized spec, which would make a later delta look like zero.
+	// Snapshot the charge before ResizePod. A later persist replaces
+	// *pod, and recomputing the delta from that object is zero.
+	inPlace := r.inPlacePodLevelResources()
 	quotaCurrent := resourceRequirementsFromValues(liveContainerCurrent(pod, containerRec))
-	if err := tryReserveQuotaForPod(p.Checks, pod, containerRec.Name, r.inPlacePodLevelResources(), quotaCurrent, target); err != nil {
+	chargeCPU, chargeMem, chargeCPULim, chargeMemLim, scopePod := podQuotaCharge(pod, containerRec.Name, inPlace, quotaCurrent, target)
+	if err := tryReserveQuotaForPod(p.Checks, pod, containerRec.Name, inPlace, quotaCurrent, target); err != nil {
 		reason := "quota/limitrange violation: " + err.Error()
 		logger.Info("Skipping resize: "+reason,
 			"pod", pod.Name, "container", containerRec.Name)
@@ -1140,7 +1142,7 @@ func (r *AttunePolicyReconciler) resizeContainer(
 	keepQuota := false
 	defer func() {
 		if !keepQuota {
-			refundQuotaForPod(p.Checks, pod, containerRec.Name, r.inPlacePodLevelResources(), quotaCurrent, target)
+			refundQuotaCharged(p.Checks, scopePod, chargeCPU, chargeMem, chargeCPULim, chargeMemLim)
 		}
 	}()
 
@@ -1250,6 +1252,11 @@ func (r *AttunePolicyReconciler) resizeContainer(
 		revertFailed := false
 		revertCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), safetyRevertTimeout)
 		revertErr := monitor.RevertPod(revertCtx, revertRecord)
+		if revertErr == nil {
+			if fresh, ferr := r.fetchLivePodForResize(revertCtx, pod); ferr == nil && fresh != nil {
+				*pod = *fresh
+			}
+		}
 		cancel()
 		if revertErr != nil {
 			logger.Error(revertErr, "Failed to revert pod after "+reason, "pod", pod.Name)

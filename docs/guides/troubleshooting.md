@@ -1274,12 +1274,16 @@ request is not resized for this rounding alone. See
 **Symptom**: Operator logs `Skipping resize: quota/limitrange violation`
 with a message mentioning `exceed ResourceQuota`.
 
-**Cause**: The resize would increase CPU or memory requests beyond the
-remaining headroom in the namespace's ResourceQuota. Attune uses
-`requests.cpu` / `requests.memory` when those names are present, or the
-`cpu` / `memory` aliases when a quota uses the short names. Headroom
-includes increases already applied earlier in the same cycle, so a
-later container is skipped instead of being sent and rejected.
+**Cause**: The resize would increase the pod's quota charge beyond the
+remaining headroom. The charge is the planned pod, so a BestEffort pod
+that gains a request is checked against `NotBestEffort` quotas. A
+`NotIn` scope excludes that value. A quota limited to
+cross-namespace affinity, or to volume attributes, does not block
+other pods. Attune uses `requests.cpu` / `requests.memory` when those
+names are present, or the `cpu` / `memory` aliases when a quota uses
+the short names. Headroom includes increases already applied earlier
+in the same cycle, so a later container is skipped instead of being
+sent and rejected. A resize that is reverted releases that reservation.
 
 **Fix**:
 
