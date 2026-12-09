@@ -1240,8 +1240,10 @@ Jobs:
     - Fails when prepare-matrix, E2E, or fuzz fails, or when one of those
       jobs is cancelled or skipped while another succeeded. A fully
       cancelled run does not fail Nightly Results and does not change
-      the open failure issue. A scheduled 1.37 (experimental) failure
-      does not fail Nightly Results.
+      the open failure issue. Every current cell is required, including
+      1.37, so a red 1.37 cell fails Nightly Results. continue-on-error
+      applies only when a future cell sets experimental and the run is
+      the schedule.
     - On schedule, a red run opens or updates an assigned issue labeled
       e2e-nightly-failure and ready. The assignee is the
       NIGHTLY_FAILURE_ASSIGNEE repository variable, or SebTardif when
