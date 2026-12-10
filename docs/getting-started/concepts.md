@@ -170,6 +170,10 @@ The Prometheus address is resolved in order:
 1. `spec.metricsSource.prometheus.address` on the AttunePolicy
 2. `spec.metricsSource.prometheus.address` on an AttuneNamespaceDefaults resource in the same namespace
 3. `spec.metricsSource.prometheus.address` on an AttuneDefaults resource
+
+The operator reads those two objects from the API server, not from its
+informer cache, so a namespace override created with the policy is
+visible on the first reconcile.
 4. Auto-discovery: Prometheus Operator CRD (`monitoring.coreos.com/v1 Prometheus`)
 5. Auto-discovery: well-known service names (`prometheus-server`,
    `prometheus-kube-prometheus-prometheus`) in common namespaces

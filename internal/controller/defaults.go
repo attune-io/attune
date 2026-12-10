@@ -51,7 +51,7 @@ func (r *AttunePolicyReconciler) fetchDefaults(ctx context.Context, namespace st
 // object that was merged.
 func (r *AttunePolicyReconciler) fetchDefaultsForAuth(ctx context.Context, namespace string) (*attunev1alpha1.AttuneDefaults, bool, bool, *attunev1alpha1.AttuneDefaultsSpec, error) {
 	var nsList attunev1alpha1.AttuneNamespaceDefaultsList
-	if err := r.List(ctx, &nsList, client.InNamespace(namespace)); err != nil {
+	if err := r.listDefaults(ctx, &nsList, client.InNamespace(namespace)); err != nil {
 		return nil, false, false, nil, fmt.Errorf("listing AttuneNamespaceDefaults in %s: %w", namespace, err)
 	}
 	var nsDefaults *attunev1alpha1.AttuneDefaults
@@ -75,7 +75,7 @@ func (r *AttunePolicyReconciler) fetchDefaultsForAuth(ctx context.Context, names
 	}
 
 	var clusterList attunev1alpha1.AttuneDefaultsList
-	if err := r.List(ctx, &clusterList); err != nil {
+	if err := r.listDefaults(ctx, &clusterList); err != nil {
 		return nil, false, false, nil, fmt.Errorf("listing AttuneDefaults: %w", err)
 	}
 	var clusterDefaults *attunev1alpha1.AttuneDefaults
@@ -89,6 +89,17 @@ func (r *AttunePolicyReconciler) fetchDefaultsForAuth(ctx context.Context, names
 	}
 
 	return pkgdefaults.CombineDefaultsLayers(clusterDefaults, nsDefaults), namespaceSetAddress, namespaceSetDatadog, nsSpec, nil
+}
+
+// listDefaults reads AttuneDefaults and AttuneNamespaceDefaults from the
+// API server. The informer can still be empty on the first reconcile
+// after those objects are created, which would apply the cluster
+// address and miss the namespace override.
+func (r *AttunePolicyReconciler) listDefaults(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if r.APIReader != nil {
+		return r.APIReader.List(ctx, list, opts...)
+	}
+	return r.List(ctx, list, opts...)
 }
 
 func metricsSourceHasPrometheusAddress(ms *attunev1alpha1.MetricsSource) bool {
