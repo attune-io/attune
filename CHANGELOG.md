@@ -6,6 +6,15 @@ The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.41](https://github.com/attune-io/attune/compare/v0.1.40...v0.1.41) (2026-12-10)
+
+
+### Bug Fixes
+
+* match quota scopes and refund the recorded charge ([#1206](https://github.com/attune-io/attune/issues/1206)) ([b534f30](https://github.com/attune-io/attune/commit/b534f30df3acd8c2bd26299a14e23aa2d8a5bc06))
+* read attune defaults from the api server ([#1207](https://github.com/attune-io/attune/issues/1207)) ([4cb294f](https://github.com/attune-io/attune/commit/4cb294fa70caac4f873a9eccf1a3deeca225bf8c))
+* restore lower memory limits on revert for kubernetes 1.34+ ([#1204](https://github.com/attune-io/attune/issues/1204)) ([714f76a](https://github.com/attune-io/attune/commit/714f76a81b62d3d2718237a4387703a3075698c3))
+
 ## [0.1.40](https://github.com/attune-io/attune/compare/v0.1.39...v0.1.40) (2026-11-25)
 
 
