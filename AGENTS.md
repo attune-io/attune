@@ -34,6 +34,7 @@ controller-runtime v0.25.2, Kubebuilder v4, K8s API v0.37.2.
 - Helm chart tests: `make helm-unittest`
 - Helm lint + template validation: `make helm-lint`
 - Doc defaults consistency check: `make verify-doc-defaults`
+- CRD upgrade safety: `make verify-crd-upgrade-safety` (compares `config/crd/bases` with `origin/main`)
 - Fast pre-commit checks: `make verify-quick` (no integration tests or govulncheck)
 - Local gate: `make verify` (lint, unit and integration tests, Helm, govulncheck, generated files)
 - Docs strict build: `make docs-build` (CI Docs Check; not part of `make verify`)
@@ -134,6 +135,17 @@ server at admission time, **before** webhooks run. A zero value that
 violates a CRD-level `minimum` is rejected even if the webhook would
 accept it. When writing tests that create CRs, always respect CRD-level
 constraints; webhook-level logic cannot override them.
+
+### CRD upgrades through OLM
+
+OperatorHub upgrades the CRDs in the bundle. OLM holds the InstallPlan
+when the new CRD removes a version, removes a field, changes a field's
+type, changes scope, or marks a new field required. Add fields as
+optional (`// +optional`, and do not mark them required).
+`make verify-crd-upgrade-safety` compares `config/crd/bases` with
+`origin/main`. Description edits and new optional fields pass. A
+tighter enum, minimum, or maximum can still be rejected by the
+catalog preflight.
 
 ### Pod resize
 

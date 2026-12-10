@@ -142,7 +142,8 @@ kubectl create -f https://operatorhub.io/install/attune.yaml
 
 This subscribes to the `stable` channel and auto-updates when new versions
 are published. The OLM bundle includes all CRDs, RBAC, and the operator
-deployment.
+deployment. To hold that upgrade, see
+[OperatorHub upgrades](../guides/upgrading.md#operatorhub-upgrades).
 
 ## Install with raw manifests
 

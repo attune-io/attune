@@ -195,6 +195,10 @@ local noise).
   `make sync-olm-rbac` copies them into the CSV template. The
   leases rule stays. `make generate-olm-bundle` copies them into
   the bundle it writes.
+- [ ] CRD changes stay safe for an OLM upgrade.
+  `make verify-crd-upgrade-safety` compares `config/crd/bases`
+  with `origin/main`. A removed version, a removed field, a type
+  change, a scope change, or a newly required field fails the check.
 
 ## Patch releases
 
