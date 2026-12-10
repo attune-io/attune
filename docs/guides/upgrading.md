@@ -37,7 +37,8 @@ authentication.
 ## v0.1.38 to v0.1.39
 
 No CRD change. Existing policy YAML still applies. Upgrade the chart to
-0.1.39, or set the image tag to `0.1.39` or `v0.1.39`. The image is
+0.1.39 and leave `image.tag` empty. The chart uses `appVersion`
+`0.1.39`. Clear `image.tag` if it is already set. The image is
 built with Go 1.27.4.
 
 Kubernetes support stays 1.32 and newer. On 1.33, an in-place memory
@@ -104,8 +105,9 @@ gap, memory request gap, and estimated monthly request gap.
 ## v0.1.35 to v0.1.36
 
 Existing policy YAML still applies. When 0.1.36 is published, upgrade the
-chart to 0.1.36, or set the image tag to `0.1.36` or `v0.1.36`. The image
-is built with Go 1.27.3.
+chart to 0.1.36 and leave `image.tag` empty. The chart uses `appVersion`
+`0.1.36`. Clear `image.tag` if it is already set. The image is built with
+Go 1.27.3.
 
 Apply the 0.1.36 CRDs before or with the controller. Helm does not update
 CRDs on `helm upgrade`. The CRD text for `export.configMap` and
@@ -166,8 +168,9 @@ as `Failed`.
 
 ## v0.1.34 to v0.1.35
 
-No CRD change and no policy YAML change. Upgrade the chart to 0.1.35,
-or set the image tag to `0.1.35` or `v0.1.35`. The image is still built
+No CRD change and no policy YAML change. Upgrade the chart to 0.1.35
+and leave `image.tag` empty. The chart uses `appVersion` `0.1.35`.
+Clear `image.tag` if it is already set. The image is still built
 with Go 1.27.2.
 
 The CloudWatch client is v1.74.0. You do not change your CloudWatch
@@ -217,8 +220,9 @@ See [Weekly report did not post](troubleshooting.md#weekly-report-did-not-post).
 ## v0.1.33 to v0.1.34
 
 No CRD change and no policy YAML change. When 0.1.34 is published,
-upgrade the chart to 0.1.34, or set the image tag to `0.1.34` or
-`v0.1.34`. The image is built with Go 1.27.2.
+upgrade the chart to 0.1.34 and leave `image.tag` empty. The chart
+uses `appVersion` `0.1.34`. Clear `image.tag` if it is already set.
+The image is built with Go 1.27.2.
 
 ### HPA auto-tune names the containers in a stored base
 
@@ -1214,8 +1218,9 @@ The OpenTelemetry `awscontainerinsightreceiver` multiplies the core rate by 1000
    `releases/latest` is v0.1.33 only after that tag is published. Do
    not apply an older `crds.yaml`.
 
-2. Upgrade the chart to 0.1.33, or set `image.tag` to `0.1.33` or
-   `v0.1.33`. A Helm upgrade updates the ClusterRole. Raw manifests
+2. Upgrade the chart to 0.1.33 and leave `image.tag` empty. The chart
+   uses `appVersion` `0.1.33`. Clear `image.tag` if it is already set.
+   A Helm upgrade updates the ClusterRole. Raw manifests
    need the same rules: `apps/controllerrevisions` get, list, and
    watch, and `argoproj.io` `rollouts` get, list, watch, patch, and
    update. `list` on `config.openshift.io` `apiservers` and `watch` on
@@ -1307,8 +1312,8 @@ request unchanged until a real percentile exists.
 
 ### Upgrade the chart and image
 
-1. Upgrade the chart to 0.1.32, or set `image.tag` to `0.1.32` or
-   `v0.1.32`.
+1. Upgrade the chart to 0.1.32 and leave `image.tag` empty. The chart
+   uses `appVersion` `0.1.32`. Clear `image.tag` if it is already set.
 2. Pull `ghcr.io/attune-io/attune:v0.1.32` or
    `ghcr.io/attune-io/attune:0.1.32`. Both tags point at the same
    digest.
@@ -1407,8 +1412,8 @@ See [Troubleshooting: MetricsUnavailable](troubleshooting.md#metricsunavailable)
 
 ### Upgrade the chart and image
 
-1. Upgrade the chart to 0.1.30, or set `image.tag` to `0.1.30` or
-   `v0.1.30`.
+1. Upgrade the chart to 0.1.30 and leave `image.tag` empty. The chart
+   uses `appVersion` `0.1.30`. Clear `image.tag` if it is already set.
 2. Pull `ghcr.io/attune-io/attune:v0.1.30` or
    `ghcr.io/attune-io/attune:0.1.30`. Both tags point at the same
    digest.
@@ -1529,8 +1534,8 @@ See [CLI: doctor](../reference/cli.md#doctor).
 
 ### Upgrade the chart and image
 
-1. Upgrade the chart to 0.1.29, or set `image.tag` to `0.1.29` or
-   `v0.1.29`.
+1. Upgrade the chart to 0.1.29 and leave `image.tag` empty. The chart
+   uses `appVersion` `0.1.29`. Clear `image.tag` if it is already set.
 2. Pull `ghcr.io/attune-io/attune:v0.1.29` or
    `ghcr.io/attune-io/attune:0.1.29`. Both tags point at the same
    digest.
@@ -1638,8 +1643,8 @@ WARN](troubleshooting.md#doctor-cgroup-v2-is-warn).
 
 ### Upgrade the chart and image
 
-1. Upgrade the chart to 0.1.28, or set `image.tag` to `0.1.28` or
-   `v0.1.28`.
+1. Upgrade the chart to 0.1.28 and leave `image.tag` empty. The chart
+   uses `appVersion` `0.1.28`. Clear `image.tag` if it is already set.
 2. Pull `ghcr.io/attune-io/attune:v0.1.28` or
    `ghcr.io/attune-io/attune:0.1.28`. Both tags point at the same
    digest.
