@@ -224,6 +224,39 @@ func TestFetchDefaults_NamespaceScopedOverridesCluster(t *testing.T) {
 	assert.Equal(t, int32(90), result.Spec.CPU.Percentile)
 }
 
+func TestFetchDefaults_LiveReaderSeesNamespaceAddressMissingFromCache(t *testing.T) {
+	clusterDefaults := &attunev1alpha1.AttuneDefaults{
+		ObjectMeta: metav1.ObjectMeta{Name: "zzz-e2e-wrong-defaults"},
+		Spec: attunev1alpha1.AttuneDefaultsSpec{
+			MetricsSource: &attunev1alpha1.MetricsSource{
+				Prometheus: &attunev1alpha1.PrometheusConfig{Address: "http://wrong-address:9090"},
+			},
+		},
+	}
+	nsDefaults := &attunev1alpha1.AttuneNamespaceDefaults{
+		ObjectMeta: metav1.ObjectMeta{Name: "ns-defaults", Namespace: "production"},
+		Spec: attunev1alpha1.AttuneDefaultsSpec{
+			MetricsSource: &attunev1alpha1.MetricsSource{
+				Prometheus: &attunev1alpha1.PrometheusConfig{Address: "http://prometheus-server.monitoring:80"},
+			},
+		},
+	}
+	scheme := testScheme()
+	cacheClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(clusterDefaults).Build()
+	liveClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(clusterDefaults, nsDefaults).Build()
+	r := NewAttunePolicyReconciler()
+	r.Client = cacheClient
+	r.APIReader = liveClient
+	r.Scheme = scheme
+
+	result, err := r.fetchDefaults(context.Background(), "production")
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.NotNil(t, result.Spec.MetricsSource)
+	require.NotNil(t, result.Spec.MetricsSource.Prometheus)
+	assert.Equal(t, "http://prometheus-server.monitoring:80", result.Spec.MetricsSource.Prometheus.Address)
+}
+
 func TestFetchDefaults_NamespaceMergesWithClusterDefaults(t *testing.T) {
 	// Issue #394: 3-tier merge — namespace wins for set fields; cluster fills gaps.
 	clusterDefaults := &attunev1alpha1.AttuneDefaults{
