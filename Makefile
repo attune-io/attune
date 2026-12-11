@@ -149,8 +149,12 @@ ci-runner-status: ## Show queued/in-progress CI runs
 		echo "none"; \
 	fi
 
+.PHONY: verify-crd-upgrade-safety
+verify-crd-upgrade-safety: ## Compare CRDs with origin/main for OLM upgrade safety
+	bash hack/verify-crd-upgrade-safety.sh
+
 .PHONY: verify-quick
-verify-quick: lint yaml-lint lint-chainsaw test python-test helm-lint helm-docs-check helm-unittest verify-boilerplate tidy-check verify-doc-defaults verify-helm-rbac verify-dashboard-metrics verify-doc-tool-versions verify-go-version-sync verify-prometheusrule-metrics verify-helm-schema-fields verify-helm-image-tag verify-release-artifacts ## Fast pre-commit checks (no integration tests or govulncheck)
+verify-quick: lint yaml-lint lint-chainsaw test python-test helm-lint helm-docs-check helm-unittest verify-boilerplate tidy-check verify-doc-defaults verify-helm-rbac verify-dashboard-metrics verify-doc-tool-versions verify-go-version-sync verify-prometheusrule-metrics verify-helm-schema-fields verify-helm-image-tag verify-release-artifacts verify-crd-upgrade-safety ## Fast pre-commit checks (no integration tests or govulncheck)
 
 .PHONY: verify
 verify: verify-quick test-integration govulncheck ## Lint, tests, Helm, govulncheck, and generated-file freshness

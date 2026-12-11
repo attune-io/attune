@@ -151,6 +151,8 @@ jobs:
               - 'dist/**'
               - 'Makefile'
               - 'hack/boilerplate.go.txt'
+              - 'hack/verify-crd-upgrade-safety.sh'
+              - 'hack/crd-upgrade-safety/**'
             # Helper scripts + their unit tests (FOSSA filter, fuzz classifier,
             # fleet reports, nightly issue body, cert-manager installer,
             # bounded k3d delete).
@@ -814,6 +816,15 @@ jobs:
             echo "::error::Generated files are stale. Run 'make manifests generate' and commit."
             exit 1
           fi
+
+      - name: Check CRD upgrade safety
+        if: github.base_ref != ''
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        shell: bash -Eeuo pipefail {0}
+        run: |
+          git fetch --no-tags --depth=1 origin "refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+          CRD_UPGRADE_BASE="origin/${BASE_REF}" bash hack/verify-crd-upgrade-safety.sh
 
       # Enforce tracked dist/install.yaml and dist/crds.yaml match current sources
       # (same check as make verify-quick). Release workflow also regenerates them.

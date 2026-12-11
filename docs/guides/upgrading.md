@@ -8,6 +8,48 @@ Maintainers: before publishing a release after multi-version product changes,
 run the full E2E Nightly matrix on tip of `main` (see
 [Releasing: full E2E matrix](../contributing/releasing.md#1b-full-e2e-matrix-required-before-tagging-a-product-release)).
 
+## OperatorHub upgrades
+
+An Attune installed from OperatorHub is upgraded by the Operator
+Lifecycle Manager (OLM). The Subscription on the `stable` channel
+moves to the newest bundle published in that catalog. A Helm release
+and an `install.yaml` install are not upgraded by that Subscription.
+
+Set `installPlanApproval` to `Manual` to hold the next upgrade. OLM
+creates the InstallPlan and leaves the running version in place until
+the plan is approved.
+
+`startingCSV` chooses the ClusterServiceVersion that OLM installs
+first, for example `attune.v0.1.40`. It does not pin the version
+after that install. With `installPlanApproval: Automatic`, a newer
+bundle in the channel still replaces it. Keep `Manual`, and do not
+approve a later InstallPlan, to stay on the version you installed.
+
+```yaml
+spec:
+  installPlanApproval: Manual
+  startingCSV: attune.v0.1.40
+```
+
+An environment variable that must survive the next upgrade belongs
+on the Subscription. OLM rebuilds the Deployment from the new bundle,
+so a `kubectl edit` of that Deployment is overwritten.
+
+```yaml
+spec:
+  config:
+    env:
+      - name: GODEBUG
+        value: fips140=on
+```
+
+Existing `AttunePolicy`, `AttuneDefaults`, and
+`AttuneNamespaceDefaults` objects stay. OLM updates the CRDs the
+bundle owns. It holds the InstallPlan when a CRD removes a version,
+removes a field, changes a field's type, changes scope, or marks a
+new field required. The running operator stays on the old version
+until that bundle is fixed. New fields on those CRDs stay optional.
+
 ## v0.1.39 to v0.1.40
 
 No CRD change. Existing policy YAML still applies.
