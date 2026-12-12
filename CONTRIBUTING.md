@@ -113,6 +113,7 @@ Run `make verify` before every commit. The Makefile `verify` and
 `verify-quick` targets are the source of truth (not this list). Today
 `make verify-quick` runs:
 
+- Go test `time.Sleep` ban (`make check-test-sleeps`)
 - golangci-lint, yaml-lint, Chainsaw lint, unit tests, Python tests
 - Helm lint, helm-docs freshness, Helm unit tests
 - boilerplate, `go mod tidy`, documentation defaults

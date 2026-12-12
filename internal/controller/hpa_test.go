@@ -1207,6 +1207,57 @@ func TestRetuneHPAAfterResize_ResourceUsesUnchangedLiveContainer(t *testing.T) {
 	assert.Equal(t, "600m", updated.Annotations[annotationHPAOriginalCPURequest])
 }
 
+func TestRetuneHPAAfterResize_ExternalAndAverageValueStay(t *testing.T) {
+	t.Parallel()
+	externalValue := qty(t, "5")
+	average := qty(t, "100m")
+	hpa := newAutoTuneHPA("api-server-hpa", "Deployment", nil,
+		cpuResourceMetric(80),
+		autoscalingv2.MetricSpec{
+			Type: autoscalingv2.ExternalMetricSourceType,
+			External: &autoscalingv2.ExternalMetricSource{
+				Metric: autoscalingv2.MetricIdentifier{Name: "queue_length"},
+				Target: autoscalingv2.MetricTarget{
+					Type:         autoscalingv2.AverageValueMetricType,
+					AverageValue: &externalValue,
+				},
+			},
+		},
+		autoscalingv2.MetricSpec{
+			Type: autoscalingv2.ResourceMetricSourceType,
+			Resource: &autoscalingv2.ResourceMetricSource{
+				Name: corev1.ResourceCPU,
+				Target: autoscalingv2.MetricTarget{
+					Type:         autoscalingv2.AverageValueMetricType,
+					AverageValue: &average,
+				},
+			},
+		},
+	)
+	pod := workloadPod("api-server", podContainer(t, "app", "400m", "1000m"))
+	updates := 0
+	cl := runHPARetune(t, []autoscalingv2.HorizontalPodAutoscaler{hpa}, &pod,
+		[]attunev1alpha1.ResizeHistoryEntry{cpuHistory("app", "400m", "200m")},
+		func() { updates++ })
+
+	updated := storedHPA(t, cl, "api-server-hpa")
+	assert.Equal(t, int32(160), metricUtil(t, updated, 0), "80 * 400/200 = 160; AverageValue and External stay")
+	assert.Equal(t, 1, updates)
+	require.NotNil(t, updated.Spec.Metrics[1].External)
+	assert.Equal(t, autoscalingv2.ExternalMetricSourceType, updated.Spec.Metrics[1].Type)
+	assert.Equal(t, "queue_length", updated.Spec.Metrics[1].External.Metric.Name)
+	assert.Equal(t, autoscalingv2.AverageValueMetricType, updated.Spec.Metrics[1].External.Target.Type)
+	require.NotNil(t, updated.Spec.Metrics[1].External.Target.AverageValue)
+	assert.Equal(t, externalValue.String(), updated.Spec.Metrics[1].External.Target.AverageValue.String())
+	assert.Nil(t, updated.Spec.Metrics[1].External.Target.AverageUtilization)
+	require.NotNil(t, updated.Spec.Metrics[2].Resource)
+	assert.Equal(t, corev1.ResourceCPU, updated.Spec.Metrics[2].Resource.Name)
+	assert.Equal(t, autoscalingv2.AverageValueMetricType, updated.Spec.Metrics[2].Resource.Target.Type)
+	require.NotNil(t, updated.Spec.Metrics[2].Resource.Target.AverageValue)
+	assert.Equal(t, average.String(), updated.Spec.Metrics[2].Resource.Target.AverageValue.String())
+	assert.Nil(t, updated.Spec.Metrics[2].Resource.Target.AverageUtilization)
+}
+
 func TestRetuneHPAAfterResize_PartialStoredBaseUsesPreResizeSum(t *testing.T) {
 	t.Parallel()
 	hpa := newAutoTuneHPA("api-server-hpa", "Deployment", map[string]string{

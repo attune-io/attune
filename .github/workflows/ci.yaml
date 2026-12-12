@@ -71,6 +71,8 @@ jobs:
               - 'Makefile'
               - 'Dockerfile'
               - 'hack/verify-go-version-sync.sh'
+              - 'hack/check-test-sleeps.sh'
+              - 'hack/test-sleep-allowlist.txt'
               - '.github/workflows/ci.yaml'
               - '.golangci.yml'
             go-source:
@@ -177,6 +179,8 @@ jobs:
               # Lint (scripts=true) runs these via python-test / make.
               - 'hack/verify-prometheusrule-metrics.sh'
               - 'hack/verify-helm-schema-fields.sh'
+              - 'hack/check-test-sleeps.sh'
+              - 'hack/test-sleep-allowlist.txt'
               - 'hack/verify-chainsaw-scripts.sh'
               - '.github/actions/setup-e2e-cluster/**'
               - '.github/workflows/e2e-nightly.yaml'
@@ -271,6 +275,10 @@ jobs:
       - name: Verify Helm schema field names match CRD
         shell: bash -Eeuo pipefail {0}
         run: bash hack/verify-helm-schema-fields.sh
+
+      - name: Ban time.Sleep in Go tests
+        shell: bash -Eeuo pipefail {0}
+        run: bash hack/check-test-sleeps.sh
 
       - name: Run helper script tests
         shell: bash -Eeuo pipefail {0}

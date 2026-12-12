@@ -21,6 +21,7 @@ package e2e_go
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -144,7 +145,7 @@ func TestE2E_OOMBump_RaisesMemoryWithoutPriorResize(t *testing.T) {
 		},
 	}
 	require.NoError(t, k8sClient.Create(ctx, policy))
-	requireMemoryStill(t, ns, appName, startMem)
+	requireMemoryStill(t, ns, policyName, appName, startMem)
 
 	oomPod := runningPodName(t, ns, appName)
 	t.Logf("exec OOM stressor into %s", oomPod)
@@ -191,21 +192,38 @@ func requireFullyUpdated(t *testing.T, name, namespace string, replicas int32) {
 	require.NoError(t, err, "deployment %s/%s was not fully updated", namespace, name)
 }
 
-func requireMemoryStill(t *testing.T, namespace, app string, start resource.Quantity) {
+func requireMemoryStill(t *testing.T, namespace, policyName, app string, start resource.Quantity) {
 	t.Helper()
-	deadline := time.Now().Add(20 * time.Second)
-	for time.Now().Before(deadline) {
-		pods, err := clientset.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{LabelSelector: "app=" + app})
-		require.NoError(t, err)
-		for i := range pods.Items {
-			mem := containerMemoryRequest(&pods.Items[i], "app")
-			require.NotNil(t, mem)
-			require.Equal(t, 0, mem.Cmp(start), "pod %s memory changed before the OOM: %s", pods.Items[i].Name, mem.String())
-			_, bumped := pods.Items[i].Annotations["attune.io/oom-bump.app"]
-			require.False(t, bumped, "pod %s already has an oom bump annotation", pods.Items[i].Name)
-		}
-		time.Sleep(2 * time.Second)
+	waitCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	err := stayTrue(waitCtx, 2*time.Second, func(c context.Context) (bool, error) {
+		return memoryStillHeld(c, namespace, app, start)
+	})
+	if err != nil {
+		logStayTrueFailure(t, namespace, policyName, app, nil)
 	}
+	require.NoError(t, err, "memory request changed or oom-bump annotation appeared before the OOM")
+}
+
+func memoryStillHeld(c context.Context, namespace, app string, start resource.Quantity) (bool, error) {
+	pods, err := clientset.CoreV1().Pods(namespace).List(c, metav1.ListOptions{LabelSelector: "app=" + app})
+	if err != nil {
+		return false, err
+	}
+	for i := range pods.Items {
+		p := &pods.Items[i]
+		mem := containerMemoryRequest(p, "app")
+		if mem == nil {
+			return false, fmt.Errorf("pod %s has no app memory request", p.Name)
+		}
+		if mem.Cmp(start) != 0 {
+			return false, fmt.Errorf("pod %s memory %s != %s", p.Name, mem.String(), start.String())
+		}
+		if _, bumped := p.Annotations[oomBumpAnnotation]; bumped {
+			return false, fmt.Errorf("pod %s already has an oom bump annotation", p.Name)
+		}
+	}
+	return true, nil
 }
 
 func runningPodName(t *testing.T, namespace, app string) string {
