@@ -543,9 +543,22 @@ directory. When referencing files elsewhere in the repo (e.g., `charts/`,
   informer cache cannot hide a just-written `/resize` spec.
 - OneShot, ScaleUp, and Paused must count live Clientset CPU decreases
   (strictly below start; pin MaxAllowed below start). Do not treat
-  `Workloads.Resized` or `cpu != start` as proof. Paused asserts Ready
-  reason only; a post-pause sleep cannot prove no further resizes when
-  cooldown is 1m and CPU is already at MaxAllowed.
+  `Workloads.Resized` or `cpu != start` as proof. Paused proof is
+  `TestE2E_Paused_StopsAfterResize`: after Ready reason `Paused`, it
+  tightens CPU `maxAllowed` below the live Clientset request and holds
+  that CPU and memory snapshot with `stayTrue` for 70s. Reading the
+  Ready reason once is not proof.
+- Do not call `time.Sleep` in `*_test.go`. Block on a channel the test
+  closes when the event happens, or poll with `require.Eventually` or
+  `wait.PollUntilContextTimeout`. `make check-test-sleeps` enforces this
+  (`hack/check-test-sleeps.sh`). `hack/test-sleep-allowlist.txt` has no
+  rows unless a call cannot wait on an event. A row is the repo-relative
+  path, a tab, the call count, a tab, and the reason.
+- A function that only maps an HPA metric, a conflict, or a scale state
+  to a result is table-tested in that package. A cluster test may show
+  that the reconciler calls it. The cluster test is not the spec of the
+  mapping. Examples: `CheckHPAConflict`, `classifyWorkloadScale`, and
+  `TestRetuneHPAMemory_ObjectAndAverageValueStay`.
 - Template persistence `AfterSuccessfulResize` E2E must accept a CPU **or**
   memory template change. A successful memory-only resize (512Mi to 64Mi)
   still patches the template and writes `TemplatePatched`. Requiring

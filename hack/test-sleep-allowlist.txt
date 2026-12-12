@@ -1,0 +1,6 @@
+# Go test time.Sleep allowlist.
+# A row is: path<TAB>count<TAB>reason
+# path is relative to the repo root, forward slashes, no ".." and no drive letter.
+# count is the number of time.Sleep calls in that file (integer >= 1).
+# Delete the row when the file no longer calls time.Sleep.
+# This file has no rows. Do not add one for a new sleep. Wait on the event.

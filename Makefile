@@ -153,8 +153,12 @@ ci-runner-status: ## Show queued/in-progress CI runs
 verify-crd-upgrade-safety: ## Compare CRDs with origin/main for OLM upgrade safety
 	bash hack/verify-crd-upgrade-safety.sh
 
+.PHONY: check-test-sleeps
+check-test-sleeps: ## Fail if a Go test calls time.Sleep
+	bash hack/check-test-sleeps.sh
+
 .PHONY: verify-quick
-verify-quick: lint yaml-lint lint-chainsaw test python-test helm-lint helm-docs-check helm-unittest verify-boilerplate tidy-check verify-doc-defaults verify-helm-rbac verify-dashboard-metrics verify-doc-tool-versions verify-go-version-sync verify-prometheusrule-metrics verify-helm-schema-fields verify-helm-image-tag verify-release-artifacts verify-crd-upgrade-safety ## Fast pre-commit checks (no integration tests or govulncheck)
+verify-quick: check-test-sleeps lint yaml-lint lint-chainsaw test python-test helm-lint helm-docs-check helm-unittest verify-boilerplate tidy-check verify-doc-defaults verify-helm-rbac verify-dashboard-metrics verify-doc-tool-versions verify-go-version-sync verify-prometheusrule-metrics verify-helm-schema-fields verify-helm-image-tag verify-release-artifacts verify-crd-upgrade-safety ## Fast pre-commit checks (no integration tests or govulncheck)
 
 .PHONY: verify
 verify: verify-quick test-integration govulncheck ## Lint, tests, Helm, govulncheck, and generated-file freshness
@@ -265,10 +269,11 @@ test-fuzz: ## Run fuzz tests (coverage-guided; FUZZTIME=30s default, deadline-fl
 	./scripts/run-fuzz.sh
 
 .PHONY: python-test
-python-test: ## Run helper script tests (fossa-filter, run-fuzz classifier, go-version sync, helm image tag, fleet reports, nightly issue body and lifecycle, k3d image import, k3d-delete, cadvisor wait, v1.32 resize verify, nightly matrix, CI triggers, apply-release-notes, dependabot rebase)
+python-test: ## Run helper script tests (fossa-filter, run-fuzz classifier, go-version sync, test sleep ban, helm image tag, fleet reports, nightly issue body and lifecycle, k3d image import, k3d-delete, cadvisor wait, v1.32 resize verify, nightly matrix, CI triggers, apply-release-notes, dependabot rebase)
 	python3 scripts/test_fossa_filter.py -v
 	bash scripts/test_run_fuzz.sh
 	bash scripts/test_verify_go_version_sync.sh
+	bash scripts/test_check_test_sleeps.sh
 	bash scripts/test_verify_helm_image_tag.sh
 	bash scripts/test_release_please_chart_image.sh
 	bash scripts/test_republish_chart_images.sh

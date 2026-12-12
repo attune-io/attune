@@ -31,6 +31,20 @@ go tool cover -html=coverage.out
     enforces this threshold and fails if coverage drops below it. Typical
     totals on `main` are about 92% of statements in `./internal/...`.
 
+### Pure metric decisions
+
+A function that only maps an HPA metric, a conflict, or a scale state to
+a result is table-tested in that package. A cluster test may show that
+the reconciler calls it. The cluster test is not the spec of the mapping.
+
+`CheckHPAConflict` locks which metric sources count as a CPU or memory
+conflict, including `External`, `Object`, and a CPU `AverageValue` target.
+`classifyWorkloadScale` locks idle versus active. CPU auto-tune follows
+the same shape as
+[TestRetuneHPAMemory_ObjectAndAverageValueStay](https://github.com/attune-io/attune/blob/main/internal/controller/hpa_memory_test.go):
+a utilization target may move, and an `External` or `AverageValue` target
+on the same HPA stays.
+
 ## Integration tests (envtest)
 
 Integration tests use controller-runtime's `envtest` to run a real API server
@@ -214,6 +228,19 @@ Both run against a real cluster in CI/nightly. Prefer:
 | **Go E2E** (`test/e2e-go/`) | Typed clients, `retry.RetryOnConflict`, status subresource loops, `t.Parallel`, shared helpers, version gates | Heavier to write; must use `t.Parallel()` only when tests do not mutate cluster-scoped state (nodes) |
 
 **Neither** can make the real kubelet emit Deferred/Infeasible without capacity races; inject status and assert operator UX instead. **Node** conditions (MemoryPressure) are injectable but **cluster-scoped**: keep those Go tests non-parallel and always restore.
+
+### Consistency polls
+
+A check that something must stay true for a whole window uses `stayTrue`
+in `test/e2e-go`. The first false result or a real client error fails
+immediately. The context deadline while the condition is still true is
+success.
+
+`TestE2E_Paused_StopsAfterResize` is the pause proof. It holds live
+Clientset CPU and memory for 70 seconds after `Ready` reason `Paused`,
+and it tightens CPU `maxAllowed` first so an ignored pause has a legal
+decrease. Do not copy that 70 second window onto other tests.
+`requireMemoryStill` is the same helper with a 20 second budget.
 
 ### Writing new E2E tests
 

@@ -90,8 +90,11 @@ func TestExporter_Start_StopsOnCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- e.Start(ctx) }()
-	// Allow initial ExportOnce + at least one tick, then cancel.
-	time.Sleep(80 * time.Millisecond)
+	require.Eventually(t, func() bool {
+		var cm corev1.ConfigMap
+		err := c.Get(context.Background(), types.NamespacedName{Namespace: "attune-system", Name: "attune-fleet-report"}, &cm)
+		return err == nil
+	}, 2*time.Second, 10*time.Millisecond)
 	cancel()
 	select {
 	case err := <-done:

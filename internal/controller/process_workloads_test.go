@@ -20,7 +20,6 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -79,9 +78,7 @@ func TestProcessWorkloads_StaleRecNotCountedForReady(t *testing.T) {
 }
 
 func TestProcessWorkloads_Parallel(t *testing.T) {
-	// Track peak concurrent queries to prove parallelism.
-	var inflight atomic.Int32
-	var peakInflight atomic.Int32
+	overlap := newInflightOverlap()
 
 	// Build 60 samples (enough to exceed the default minimumDataPoints of 48).
 	now := time.Now()
@@ -96,17 +93,8 @@ func TestProcessWorkloads_Parallel(t *testing.T) {
 
 	collector := &mockCollector{
 		queryRangeGroupedFunc: func(_ context.Context, _ string, _, _ time.Time, _ time.Duration) (map[string][]rsmetrics.Sample, error) {
-			cur := inflight.Add(1)
-			// Track the peak concurrency.
-			for {
-				peak := peakInflight.Load()
-				if cur <= peak || peakInflight.CompareAndSwap(peak, cur) {
-					break
-				}
-			}
-			// Simulate query latency to allow goroutines to overlap.
-			time.Sleep(5 * time.Millisecond)
-			inflight.Add(-1)
+			leave := overlap.enter(t)
+			defer leave()
 			return grouped, nil
 		},
 	}
@@ -147,15 +135,14 @@ func TestProcessWorkloads_Parallel(t *testing.T) {
 	assert.Equal(t, 0, result.totalQueryErrors)
 
 	// Verify actual concurrency occurred (peak > 1 proves parallelism).
-	assert.Greater(t, peakInflight.Load(), int32(1),
+	assert.Greater(t, overlap.peak.Load(), int32(1),
 		"expected concurrent queries (peak inflight > 1)")
 }
 
 func TestProcessWorkloads_ParallelPartialFailure(t *testing.T) {
 	// Verify that partial query failures don't corrupt results under
 	// concurrent access. Even-numbered workloads return errors; odd succeed.
-	var inflight atomic.Int32
-	var peakInflight atomic.Int32
+	overlap := newInflightOverlap()
 
 	now := time.Now()
 	samples := make([]rsmetrics.Sample, 60)
@@ -171,15 +158,8 @@ func TestProcessWorkloads_ParallelPartialFailure(t *testing.T) {
 	// Each workload's pod regex contains its name, so we can match on it.
 	collector := &mockCollector{
 		queryRangeGroupedFunc: func(_ context.Context, query string, _, _ time.Time, _ time.Duration) (map[string][]rsmetrics.Sample, error) {
-			cur := inflight.Add(1)
-			for {
-				peak := peakInflight.Load()
-				if cur <= peak || peakInflight.CompareAndSwap(peak, cur) {
-					break
-				}
-			}
-			time.Sleep(5 * time.Millisecond)
-			inflight.Add(-1)
+			leave := overlap.enter(t)
+			defer leave()
 
 			// Fail queries for even-numbered workloads.
 			for i := 0; i < 20; i += 2 {
@@ -226,7 +206,7 @@ func TestProcessWorkloads_ParallelPartialFailure(t *testing.T) {
 	// Even-numbered workloads fail both CPU and memory queries.
 	assert.Greater(t, result.totalQueryErrors, 0, "should have query errors")
 	// Verify parallelism still occurred despite failures.
-	assert.Greater(t, peakInflight.Load(), int32(1),
+	assert.Greater(t, overlap.peak.Load(), int32(1),
 		"expected concurrent queries even with partial failures")
 }
 

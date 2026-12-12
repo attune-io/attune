@@ -24,10 +24,12 @@ package e2e_go
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -3942,7 +3944,7 @@ func TestE2E_Paused_StopsAfterResize(t *testing.T) {
 				Overhead:         "20",
 				MinAllowed:       quantityPtr("50m"),
 				MaxAllowed:       quantityPtr("250m"),
-				MaxChangePercent: int32Ptr(100),
+				MaxChangePercent: int32Ptr(50),
 			},
 			Memory: attunev1alpha1.ResourceConfig{
 				Percentile:       99,
@@ -3984,6 +3986,216 @@ func TestE2E_Paused_StopsAfterResize(t *testing.T) {
 		}
 		return false, nil
 	}), "Ready reason should become Paused")
+
+	snap := snapshotLiveApp(t, ns, "paused-app")
+	minAllowed := resource.MustParse("50m")
+	if snap.cpu.MilliValue() <= 100 || snap.cpu.Cmp(minAllowed) <= 0 {
+		logStayTrueFailure(t, ns, "paused-policy", "paused-app", &snap)
+		t.Fatalf("live CPU %s is not above 100m and minAllowed %s", snap.cpu.String(), minAllowed.String())
+	}
+	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var p attunev1alpha1.AttunePolicy
+		if err := k8sClient.Get(ctx, types.NamespacedName{Name: "paused-policy", Namespace: ns}, &p); err != nil {
+			return err
+		}
+		if p.Spec.Paused == nil || !*p.Spec.Paused {
+			return fmt.Errorf("paused-policy is not paused")
+		}
+		p.Spec.CPU.MaxAllowed = quantityPtr("100m")
+		return k8sClient.Update(ctx, &p)
+	}))
+
+	holdCtx, holdCancel := context.WithTimeout(ctx, 70*time.Second)
+	defer holdCancel()
+	err := stayTrue(holdCtx, 2*time.Second, func(c context.Context) (bool, error) {
+		return pausedHold(c, ns, "paused-policy", "paused-app", snap)
+	})
+	if err != nil {
+		logStayTrueFailure(t, ns, "paused-policy", "paused-app", &snap)
+	}
+	require.NoError(t, err, "paused policy must keep Ready=Paused and the live CPU and memory snapshot")
+}
+
+type appRequestSnap struct {
+	cpu resource.Quantity
+	mem resource.Quantity
+}
+
+func snapshotLiveApp(t *testing.T, namespace, app string) appRequestSnap {
+	t.Helper()
+	pods, err := clientset.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{LabelSelector: "app=" + app})
+	require.NoError(t, err)
+	var found *corev1.Pod
+	n := 0
+	for i := range pods.Items {
+		p := &pods.Items[i]
+		if p.DeletionTimestamp != nil || p.Status.Phase != corev1.PodRunning {
+			continue
+		}
+		if containerNamedRequest(p, "app", corev1.ResourceCPU) == nil {
+			continue
+		}
+		n++
+		found = p
+	}
+	if n != 1 {
+		logStayTrueFailure(t, namespace, "", app, nil)
+		t.Fatalf("want exactly one live app container in %s, found %d", namespace, n)
+	}
+	cpu := containerNamedRequest(found, "app", corev1.ResourceCPU)
+	mem := containerNamedRequest(found, "app", corev1.ResourceMemory)
+	require.NotNil(t, cpu)
+	require.NotNil(t, mem)
+	return appRequestSnap{cpu: cpu.DeepCopy(), mem: mem.DeepCopy()}
+}
+
+func containerNamedRequest(pod *corev1.Pod, name string, res corev1.ResourceName) *resource.Quantity {
+	if pod == nil {
+		return nil
+	}
+	for i := range pod.Spec.Containers {
+		c := &pod.Spec.Containers[i]
+		if c.Name != name {
+			continue
+		}
+		q, ok := c.Resources.Requests[res]
+		if !ok {
+			return nil
+		}
+		return &q
+	}
+	return nil
+}
+
+func pausedHold(c context.Context, namespace, policyName, app string, snap appRequestSnap) (bool, error) {
+	pods, err := clientset.CoreV1().Pods(namespace).List(c, metav1.ListOptions{LabelSelector: "app=" + app})
+	if err != nil {
+		return false, err
+	}
+	matched := 0
+	for i := range pods.Items {
+		p := &pods.Items[i]
+		if p.DeletionTimestamp != nil || p.Status.Phase != corev1.PodRunning {
+			continue
+		}
+		cpu := containerNamedRequest(p, "app", corev1.ResourceCPU)
+		mem := containerNamedRequest(p, "app", corev1.ResourceMemory)
+		if cpu == nil && mem == nil {
+			continue
+		}
+		matched++
+		if cpu == nil {
+			return false, fmt.Errorf("pod %s has no app CPU request", p.Name)
+		}
+		if mem == nil {
+			return false, fmt.Errorf("pod %s has no app memory request", p.Name)
+		}
+		if cpu.Cmp(snap.cpu) != 0 {
+			return false, fmt.Errorf("pod %s cpu %s != snapshot %s", p.Name, cpu.String(), snap.cpu.String())
+		}
+		if mem.Cmp(snap.mem) != 0 {
+			return false, fmt.Errorf("pod %s memory %s != snapshot %s", p.Name, mem.String(), snap.mem.String())
+		}
+	}
+	if matched == 0 {
+		return false, errors.New("no live app container")
+	}
+	var policy attunev1alpha1.AttunePolicy
+	if err := k8sClient.Get(c, types.NamespacedName{Name: policyName, Namespace: namespace}, &policy); err != nil {
+		return false, err
+	}
+	for _, cond := range policy.Status.Conditions {
+		if cond.Type != attunev1alpha1.ConditionReady {
+			continue
+		}
+		if cond.Status == metav1.ConditionFalse && cond.Reason == attunev1alpha1.ReasonPaused {
+			return true, nil
+		}
+		return false, fmt.Errorf("Ready status=%s reason=%s", cond.Status, cond.Reason)
+	}
+	return false, errors.New("Ready condition missing")
+}
+
+func logStayTrueFailure(t *testing.T, namespace, policyName, app string, snap *appRequestSnap) {
+	t.Helper()
+	if snap != nil {
+		t.Logf("snapshot cpu=%s (%dm) memory=%s (%d)", snap.cpu.String(), snap.cpu.MilliValue(), snap.mem.String(), snap.mem.Value())
+	}
+	pods, err := clientset.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{LabelSelector: "app=" + app})
+	if err != nil {
+		t.Logf("list pods: %v", err)
+	} else {
+		for i := range pods.Items {
+			p := &pods.Items[i]
+			deleted := p.DeletionTimestamp != nil
+			cpu := containerNamedRequest(p, "app", corev1.ResourceCPU)
+			mem := containerNamedRequest(p, "app", corev1.ResourceMemory)
+			cpuS, memS := "<nil>", "<nil>"
+			if cpu != nil {
+				cpuS = cpu.String()
+			}
+			if mem != nil {
+				memS = mem.String()
+			}
+			t.Logf("pod=%s phase=%s deleting=%t cpu=%s memory=%s", p.Name, p.Status.Phase, deleted, cpuS, memS)
+			logRecentEvents(t, namespace, p.Name, "Pod")
+		}
+	}
+	var policies []attunev1alpha1.AttunePolicy
+	if policyName != "" {
+		var policy attunev1alpha1.AttunePolicy
+		if err := k8sClient.Get(ctx, types.NamespacedName{Name: policyName, Namespace: namespace}, &policy); err != nil {
+			t.Logf("get policy %s: %v", policyName, err)
+		} else {
+			policies = []attunev1alpha1.AttunePolicy{policy}
+		}
+	} else {
+		var list attunev1alpha1.AttunePolicyList
+		if err := k8sClient.List(ctx, &list, client.InNamespace(namespace)); err != nil {
+			t.Logf("list policies: %v", err)
+		} else {
+			policies = list.Items
+		}
+	}
+	for i := range policies {
+		p := &policies[i]
+		w := p.Status.Workloads
+		t.Logf("policy=%s discovered=%d withRecommendations=%d resized=%d pending=%d",
+			p.Name, w.Discovered, w.WithRecommendations, w.Resized, w.Pending)
+		for _, cond := range p.Status.Conditions {
+			t.Logf("  condition %s=%s reason=%s msg=%s", cond.Type, cond.Status, cond.Reason, cond.Message)
+		}
+		hist := p.Status.ResizeHistory
+		if len(hist) > 5 {
+			hist = hist[len(hist)-5:]
+		}
+		for _, row := range hist {
+			t.Logf("  history workload=%s container=%s resource=%s result=%s from=%s to=%s",
+				row.Workload, row.Container, row.Resource, row.Result, row.From, row.To)
+		}
+		logRecentEvents(t, namespace, p.Name, "AttunePolicy")
+	}
+}
+
+func logRecentEvents(t *testing.T, namespace, name, kind string) {
+	t.Helper()
+	evs, err := clientset.CoreV1().Events(namespace).List(ctx, metav1.ListOptions{
+		FieldSelector: fmt.Sprintf("involvedObject.name=%s,involvedObject.kind=%s", name, kind),
+	})
+	if err != nil {
+		t.Logf("list %s events for %s: %v", kind, name, err)
+		return
+	}
+	items := evs.Items
+	sort.SliceStable(items, func(i, j int) bool {
+		return items[i].LastTimestamp.After(items[j].LastTimestamp.Time)
+	})
+	if len(items) > 8 {
+		items = items[:8]
+	}
+	for _, ev := range items {
+		t.Logf("  event %s %s %s", ev.Type, ev.Reason, ev.Message)
+	}
 }
 
 func TestE2E_StatefulSet_AutoDecreasesCPU(t *testing.T) {

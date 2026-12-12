@@ -29,6 +29,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -537,6 +538,138 @@ func TestCheckHPAConflict_ResourceMetricsOnlyNoScaleToZeroType(t *testing.T) {
 		assert.Equal(t, ConflictHPA, conflict.Type)
 		assert.NotEqual(t, ConflictType("ScaledToZero"), conflict.Type)
 	})
+}
+
+func TestCheckHPAConflict_ExternalObjectAndAverageValue(t *testing.T) {
+	detector := NewDetector(testr.New(t))
+	externalValue, err := resource.ParseQuantity("5")
+	require.NoError(t, err)
+	objectValue, err := resource.ParseQuantity("10")
+	require.NoError(t, err)
+	cpuAverage, err := resource.ParseQuantity("100m")
+	require.NoError(t, err)
+	containerAverage, err := resource.ParseQuantity("50m")
+	require.NoError(t, err)
+	util := int32(80)
+
+	externalMetric := autoscalingv2.MetricSpec{
+		Type: autoscalingv2.ExternalMetricSourceType,
+		External: &autoscalingv2.ExternalMetricSource{
+			Metric: autoscalingv2.MetricIdentifier{Name: "queue_length"},
+			Target: autoscalingv2.MetricTarget{
+				Type:         autoscalingv2.AverageValueMetricType,
+				AverageValue: &externalValue,
+			},
+		},
+	}
+	objectMetric := autoscalingv2.MetricSpec{
+		Type: autoscalingv2.ObjectMetricSourceType,
+		Object: &autoscalingv2.ObjectMetricSource{
+			DescribedObject: autoscalingv2.CrossVersionObjectReference{Kind: "Service", Name: "api"},
+			Metric:          autoscalingv2.MetricIdentifier{Name: "queue"},
+			Target: autoscalingv2.MetricTarget{
+				Type:  autoscalingv2.ValueMetricType,
+				Value: &objectValue,
+			},
+		},
+	}
+	cpuAverageMetric := autoscalingv2.MetricSpec{
+		Type: autoscalingv2.ResourceMetricSourceType,
+		Resource: &autoscalingv2.ResourceMetricSource{
+			Name: corev1.ResourceCPU,
+			Target: autoscalingv2.MetricTarget{
+				Type:         autoscalingv2.AverageValueMetricType,
+				AverageValue: &cpuAverage,
+			},
+		},
+	}
+	cpuUtilMetric := autoscalingv2.MetricSpec{
+		Type: autoscalingv2.ResourceMetricSourceType,
+		Resource: &autoscalingv2.ResourceMetricSource{
+			Name: corev1.ResourceCPU,
+			Target: autoscalingv2.MetricTarget{
+				Type:               autoscalingv2.UtilizationMetricType,
+				AverageUtilization: &util,
+			},
+		},
+	}
+	containerAverageMetric := autoscalingv2.MetricSpec{
+		Type: autoscalingv2.ContainerResourceMetricSourceType,
+		ContainerResource: &autoscalingv2.ContainerResourceMetricSource{
+			Name:      corev1.ResourceCPU,
+			Container: "app",
+			Target: autoscalingv2.MetricTarget{
+				Type:         autoscalingv2.AverageValueMetricType,
+				AverageValue: &containerAverage,
+			},
+		},
+	}
+
+	tests := []struct {
+		name      string
+		hpaName   string
+		metrics   []autoscalingv2.MetricSpec
+		want      bool
+		averageOn bool
+	}{
+		{name: "external only", hpaName: "external-hpa", metrics: []autoscalingv2.MetricSpec{externalMetric}},
+		{name: "object only", hpaName: "object-hpa", metrics: []autoscalingv2.MetricSpec{objectMetric}},
+		{name: "cpu resource AverageValue", hpaName: "avg-hpa", metrics: []autoscalingv2.MetricSpec{cpuAverageMetric}, want: true, averageOn: true},
+		{name: "external then cpu utilization", hpaName: "mixed-hpa", metrics: []autoscalingv2.MetricSpec{externalMetric, cpuUtilMetric}, want: true},
+		{name: "container cpu AverageValue", hpaName: "container-avg-hpa", metrics: []autoscalingv2.MetricSpec{containerAverageMetric}, want: true, averageOn: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			hpa := autoscalingv2.HorizontalPodAutoscaler{
+				ObjectMeta: metav1.ObjectMeta{Name: tt.hpaName},
+				Spec: autoscalingv2.HorizontalPodAutoscalerSpec{
+					ScaleTargetRef: autoscalingv2.CrossVersionObjectReference{
+						Kind: "Deployment",
+						Name: "my-app",
+					},
+					Metrics: tt.metrics,
+				},
+			}
+			if tt.averageOn {
+				found := false
+				for _, m := range hpa.Spec.Metrics {
+					target := metricTargetOf(m)
+					if target == nil || target.Type != autoscalingv2.AverageValueMetricType {
+						continue
+					}
+					assert.Nil(t, target.AverageUtilization)
+					found = true
+				}
+				require.True(t, found, "AverageValue fixture lost its target type")
+			}
+			assert.Equal(t, tt.want, hpaHasCPUOrMemoryResourceMetric(hpa))
+			conflict := detector.CheckHPAConflict([]autoscalingv2.HorizontalPodAutoscaler{hpa}, "my-app", "Deployment")
+			if !tt.want {
+				assert.Nil(t, conflict)
+				return
+			}
+			require.NotNil(t, conflict)
+			assert.Equal(t, ConflictHPA, conflict.Type)
+			assert.Equal(t, tt.hpaName, conflict.Name)
+		})
+	}
+}
+
+func metricTargetOf(m autoscalingv2.MetricSpec) *autoscalingv2.MetricTarget {
+	switch m.Type {
+	case autoscalingv2.ResourceMetricSourceType:
+		if m.Resource == nil {
+			return nil
+		}
+		return &m.Resource.Target
+	case autoscalingv2.ContainerResourceMetricSourceType:
+		if m.ContainerResource == nil {
+			return nil
+		}
+		return &m.ContainerResource.Target
+	default:
+		return nil
+	}
 }
 
 // ---------- CheckPolicyConflict ----------

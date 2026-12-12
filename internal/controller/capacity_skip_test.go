@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	goruntime "runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1139,9 +1140,13 @@ func TestNeighborRequestTotals_SingleFlightOneList(t *testing.T) {
 	reconciler := NewAttunePolicyReconciler()
 	cs := kubefake.NewSimpleClientset(self.DeepCopy(), other.DeepCopy())
 	var lists atomic.Int32
+	release := make(chan struct{})
+	var once sync.Once
+	closeRelease := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(closeRelease)
 	cs.PrependReactor("list", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
 		lists.Add(1)
-		time.Sleep(40 * time.Millisecond)
+		<-release
 		return false, nil, nil
 	})
 	reconciler.Clientset = cs
@@ -1156,8 +1161,96 @@ func TestNeighborRequestTotals_SingleFlightOneList(t *testing.T) {
 			assert.NoError(t, err)
 		}()
 	}
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+	for {
+		dump := allGoroutineStacks()
+		if peerWaitingOnNodeFlight(dump) {
+			closeRelease()
+			break
+		}
+		select {
+		case <-timer.C:
+			closeRelease()
+			wg.Wait()
+			shown := dump
+			if len(shown) > 4096 {
+				shown = shown[:4096]
+			}
+			t.Fatalf("second neighborRequestTotals did not join the in-flight List (lists=%d)\n%s", lists.Load(), shown)
+		default:
+			goruntime.Gosched()
+		}
+	}
 	wg.Wait()
 	assert.Equal(t, int32(1), lists.Load(), "two workers on one node must share one List")
+}
+
+func allGoroutineStacks() string {
+	buf := make([]byte, 1<<16)
+	for {
+		n := goruntime.Stack(buf, true)
+		if n < len(buf) {
+			return string(buf[:n])
+		}
+		buf = make([]byte, len(buf)*2)
+	}
+}
+
+func peerWaitingOnNodeFlight(all string) bool {
+	for _, block := range strings.Split(all, "\n\ngoroutine ") {
+		line, _, _ := strings.Cut(block, "\n")
+		if !strings.Contains(line, "[sync.WaitGroup.Wait") {
+			continue
+		}
+		if !strings.Contains(block, "singleflight.(*Group).Do") {
+			continue
+		}
+		if !strings.Contains(block, "neighborRequestTotals") {
+			continue
+		}
+		if strings.Contains(block, "listNodeNeighbors") {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func TestPeerWaitingOnNodeFlight(t *testing.T) {
+	peer := "goroutine 18 [sync.WaitGroup.Wait]:\n" +
+		"sync.(*WaitGroup).Wait()\n" +
+		"golang.org/x/sync/singleflight.(*Group).Do()\n" +
+		"github.com/attune-io/attune/internal/controller.(*AttunePolicyReconciler).neighborRequestTotals()\n"
+	leader := "goroutine 19 [chan receive]:\n" +
+		"github.com/attune-io/attune/internal/controller.(*AttunePolicyReconciler).listNodeNeighbors()\n" +
+		"golang.org/x/sync/singleflight.(*Group).Do()\n" +
+		"github.com/attune-io/attune/internal/controller.(*AttunePolicyReconciler).neighborRequestTotals()\n"
+	noDo := "goroutine 20 [sync.WaitGroup.Wait]:\n" +
+		"github.com/attune-io/attune/internal/controller.(*AttunePolicyReconciler).neighborRequestTotals()\n"
+	running := "goroutine 21 [running]:\n" +
+		"golang.org/x/sync/singleflight.(*Group).Do()\n" +
+		"github.com/attune-io/attune/internal/controller.(*AttunePolicyReconciler).neighborRequestTotals()\n"
+	sem := "goroutine 22 [semacquire]:\n" +
+		"sync.runtime_SemacquireWaitGroup()\n" +
+		"golang.org/x/sync/singleflight.(*Group).Do()\n" +
+		"github.com/attune-io/attune/internal/controller.(*AttunePolicyReconciler).neighborRequestTotals()\n"
+	tests := []struct {
+		name string
+		dump string
+		want bool
+	}{
+		{name: "follower in WaitGroup.Wait", dump: peer, want: true},
+		{name: "leader blocked in the reactor", dump: leader, want: false},
+		{name: "WaitGroup.Wait without Group.Do", dump: noDo, want: false},
+		{name: "running inside Group.Do", dump: running, want: false},
+		{name: "semacquire is not this toolchain's Wait status", dump: sem, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, peerWaitingOnNodeFlight(tt.dump))
+		})
+	}
 }
 
 // effectiveRequestCase is one CPU increase of container "main" on a node
