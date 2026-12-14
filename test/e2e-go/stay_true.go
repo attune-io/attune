@@ -82,15 +82,17 @@ func stayTrueLoop(ctx context.Context, cond func(context.Context) (bool, error),
 			return nil
 		}
 		if err != nil && rateLimiterWouldExceedDeadline(err) {
-			if ctx.Err() != nil {
-				return nil
+			// Clear err before falling through. A finished poll is
+			// success, and returning nil while err is set fails nilerr.
+			if ctx.Err() == nil {
+				select {
+				case <-ctx.Done():
+				case <-ticks:
+					continue
+				}
 			}
-			select {
-			case <-ctx.Done():
-				return nil
-			case <-ticks:
-			}
-			continue
+			err = nil
+			ok = true
 		}
 		if err != nil {
 			return fmt.Errorf("stayTrue: condition error: %w", err)
