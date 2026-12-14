@@ -108,6 +108,13 @@ func TestMain(m *testing.M) {
 		panic("failed to add scheme: " + err.Error())
 	}
 
+	// QPS and Burst stay zero. client-go then uses DefaultQPS (5) and
+	// DefaultBurst (10), one limiter per REST client. Raising them does
+	// not fix a poll whose deadline instant has already passed: reserveN
+	// refuses a non-positive waitLimit even when a token is available.
+	// An empty bucket is the other trigger. A higher QPS only shortens
+	// that gap. Hold reads use holdReadContext so they are not bound by
+	// the poll deadline.
 	k8sClient, err = client.New(cfg, client.Options{Scheme: scheme.Scheme})
 	if err != nil {
 		panic("failed to create client: " + err.Error())
@@ -4067,8 +4074,10 @@ func containerNamedRequest(pod *corev1.Pod, name string, res corev1.ResourceName
 	return nil
 }
 
-func pausedHold(c context.Context, namespace, policyName, app string, snap appRequestSnap) (bool, error) {
-	pods, err := clientset.CoreV1().Pods(namespace).List(c, metav1.ListOptions{LabelSelector: "app=" + app})
+func pausedHold(_ context.Context, namespace, policyName, app string, snap appRequestSnap) (bool, error) {
+	readCtx, cancel := holdReadContext(ctx)
+	defer cancel()
+	pods, err := clientset.CoreV1().Pods(namespace).List(readCtx, metav1.ListOptions{LabelSelector: "app=" + app})
 	if err != nil {
 		return false, err
 	}
@@ -4101,7 +4110,7 @@ func pausedHold(c context.Context, namespace, policyName, app string, snap appRe
 		return false, errors.New("no live app container")
 	}
 	var policy attunev1alpha1.AttunePolicy
-	if err := k8sClient.Get(c, types.NamespacedName{Name: policyName, Namespace: namespace}, &policy); err != nil {
+	if err := k8sClient.Get(readCtx, types.NamespacedName{Name: policyName, Namespace: namespace}, &policy); err != nil {
 		return false, err
 	}
 	for _, cond := range policy.Status.Conditions {

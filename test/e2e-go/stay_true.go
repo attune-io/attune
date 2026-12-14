@@ -20,12 +20,42 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
+// rateLimiterDeadlineSnippet is the plain text from
+// golang.org/x/time/rate when the reserved wait is longer than the
+// context deadline. client-go wraps it. There is no typed error.
+const rateLimiterDeadlineSnippet = "would exceed context deadline"
+
+// holdReadContext is the context for List and Get inside a stayTrue
+// condition. Pass the suite context (package ctx), never the poll
+// context. The child keeps the suite deadline and suite cancellation.
+// It does not carry the 20s or 70s poll deadline.
+func holdReadContext(suite context.Context) (context.Context, context.CancelFunc) {
+	return context.WithCancel(suite)
+}
+
+func rateLimiterWouldExceedDeadline(err error) bool {
+	for err != nil {
+		if strings.Contains(err.Error(), rateLimiterDeadlineSnippet) {
+			return true
+		}
+		err = errors.Unwrap(err)
+	}
+	return false
+}
+
 // stayTrue polls cond until ctx ends.
 // The first call runs immediately. A later call waits on a ticker.
-// A false result or an error fails immediately.
+// A false result fails immediately, including (false, nil) on an
+// already-canceled context.
+// The rate-limiter deadline string ("would exceed context deadline")
+// is not that failure. While the poll context is open, stayTrue waits
+// for the next tick and tries again. Once the poll context is done,
+// it returns nil.
+// Any other error fails immediately.
 // The deadline passing while cond is still true is success.
 // interval must be greater than zero.
 func stayTrue(ctx context.Context, interval time.Duration, cond func(context.Context) (bool, error)) error {
@@ -44,10 +74,25 @@ func stayTrueLoop(ctx context.Context, cond func(context.Context) (bool, error),
 	for {
 		ok, err := cond(ctx)
 		// A Get cancelled by this deadline is not a broken invariant.
-		// Check that before !ok. Callers return (false, err) on API errors,
-		// and err is ctx.Err() when the window ended mid-read.
+		// The rate-limiter deadline string is the same class: the poll
+		// ended before a token was available. Check both before !ok.
+		// Callers return (false, err) on API errors, and err is ctx.Err()
+		// when the window ended mid-read.
 		if err != nil && ctx.Err() != nil && errors.Is(err, ctx.Err()) {
 			return nil
+		}
+		if err != nil && rateLimiterWouldExceedDeadline(err) {
+			// Clear err before falling through. A finished poll is
+			// success, and returning nil while err is set fails nilerr.
+			if ctx.Err() == nil {
+				select {
+				case <-ctx.Done():
+				case <-ticks:
+					continue
+				}
+			}
+			err = nil
+			ok = true
 		}
 		if err != nil {
 			return fmt.Errorf("stayTrue: condition error: %w", err)
