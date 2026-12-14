@@ -205,8 +205,12 @@ func requireMemoryStill(t *testing.T, namespace, policyName, app string, start r
 	require.NoError(t, err, "memory request changed or oom-bump annotation appeared before the OOM")
 }
 
-func memoryStillHeld(c context.Context, namespace, app string, start resource.Quantity) (bool, error) {
-	pods, err := clientset.CoreV1().Pods(namespace).List(c, metav1.ListOptions{LabelSelector: "app=" + app})
+// poll is the stayTrue window. List must not use it: a token wait longer
+// than the leftover window is a rate-limiter error, not a memory change.
+func memoryStillHeld(_ context.Context, namespace, app string, start resource.Quantity) (bool, error) {
+	readCtx, cancel := holdReadContext(ctx)
+	defer cancel()
+	pods, err := clientset.CoreV1().Pods(namespace).List(readCtx, metav1.ListOptions{LabelSelector: "app=" + app})
 	if err != nil {
 		return false, err
 	}
