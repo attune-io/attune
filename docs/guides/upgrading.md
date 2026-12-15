@@ -61,7 +61,7 @@ clients. An image-only upgrade does this too, because `--metrics-secure`
 defaults to true.
 
 Scrapes of `http://<operator>:8080/metrics` fail until Prometheus uses
-HTTPS, sends its pod token (`authorization.credentialsFile`), sets
+HTTPS, sends its pod token (`bearerTokenFile`), sets
 `tlsConfig.insecureSkipVerify: true`, and has `get` on the non-resource
 URL `/metrics`. The certificate is for `localhost` only, so a CA bundle
 does not make the Service name verify.

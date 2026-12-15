@@ -6,6 +6,8 @@
 # scans the operator image a default install pulls, not :latest.
 # Without --push this only prints the plan. With --push it pushes the
 # chart to GHCR, copies it to Docker Hub, and cosign-signs both.
+# A failed rewrite, push, or sign fails that version. A failed GHCR
+# push or GHCR sign is not followed by the Docker Hub copy.
 # Re-pushing replaces the OCI digest, so the old signature is no longer
 # valid. The sign steps attach a signature to the new digest.
 #
@@ -107,8 +109,9 @@ chart_version_of() {
 rewrite_chart() {
   local chart="$1"
   local label="$2"
-  local rendered chosen old_new status
-  rendered="$(helm template repoint "$chart" --set webhooks.enabled=false | python3 "$PY" rendered)"
+  local rendered chosen old_new status candidates
+  rendered="$(helm template repoint "$chart" --set webhooks.enabled=false | python3 "$PY" rendered)" || return
+  candidates="$(python3 "$PY" candidates --rendered "$rendered")" || return
   local -a exists=()
   local tag
   while IFS= read -r tag; do
@@ -123,13 +126,13 @@ rewrite_chart() {
       echo "FAIL: tag check for ${tag} exited ${status}" >&2
       return 1
     fi
-  done < <(python3 "$PY" candidates --rendered "$rendered")
+  done <<< "$candidates"
   if [[ ${#exists[@]} -eq 0 ]]; then
-    chosen="$(python3 "$PY" choose --rendered "$rendered")"
+    chosen="$(python3 "$PY" choose --rendered "$rendered")" || return
   else
-    chosen="$(python3 "$PY" choose --rendered "$rendered" "${exists[@]}")"
+    chosen="$(python3 "$PY" choose --rendered "$rendered" "${exists[@]}")" || return
   fi
-  old_new="$(python3 "$PY" apply --file "${chart}/Chart.yaml" --image "$chosen")"
+  old_new="$(python3 "$PY" apply --file "${chart}/Chart.yaml" --image "$chosen")" || return
   echo "PLAN: chart=${label} rendered=${rendered} ${old_new//$'\n'/ }" >&2
   printf '%s\n' "$old_new" | awk -F= '/^changed=/{print $2}'
 }
@@ -137,12 +140,25 @@ rewrite_chart() {
 push_chart() {
   local chart="$1"
   local version="$2"
-  local dest tgz
+  local dest tgz status
   dest="$(mktemp -d)"
   tgz="$(helm package "$chart" --destination "$dest" | awk -F': ' '/saved it to/{print $2}')"
-  [[ -n "$tgz" && -f "$tgz" ]] || { echo "FAIL: helm package produced no archive for ${version}" >&2; exit 1; }
+  status=$?
+  if [[ "$status" -ne 0 || -z "$tgz" || ! -f "$tgz" ]]; then
+    echo "FAIL: helm package produced no archive for ${version}" >&2
+    rm -rf "$dest"
+    if [[ "$status" -ne 0 ]]; then
+      return "$status"
+    fi
+    return 1
+  fi
   record_or_run helm push "$tgz" oci://ghcr.io/attune-io/charts
+  status=$?
   rm -rf "$dest"
+  if [[ "$status" -ne 0 ]]; then
+    echo "FAIL: helm push ${version}" >&2
+    return "$status"
+  fi
 }
 
 # Sign even when the annotation was already correct. A previous run can
@@ -150,20 +166,33 @@ push_chart() {
 # would leave the new digest unsigned.
 sign_chart() {
   local version="$1"
-  record_or_run cosign sign --yes "${GHCR_CHART}:${version}"
-  record_or_run oras cp "${GHCR_CHART}:${version}" "registry-1.docker.io/attuneio/attune-chart:${version}"
-  record_or_run cosign sign --yes "${DOCKER_CHART}:${version}"
+  if ! record_or_run cosign sign --yes "${GHCR_CHART}:${version}"; then
+    echo "FAIL: cosign sign ${GHCR_CHART}:${version}" >&2
+    return 1
+  fi
+  if ! record_or_run oras cp "${GHCR_CHART}:${version}" "registry-1.docker.io/attuneio/attune-chart:${version}"; then
+    echo "FAIL: oras cp ${version}" >&2
+    return 1
+  fi
+  if ! record_or_run cosign sign --yes "${DOCKER_CHART}:${version}"; then
+    echo "FAIL: cosign sign ${DOCKER_CHART}:${version}" >&2
+    return 1
+  fi
 }
 
 process_dir() {
   local chart="$1"
   local label="$2"
   local changed version
-  changed="$(rewrite_chart "$chart" "$label")"
+  if ! changed="$(rewrite_chart "$chart" "$label")"; then
+    return 1
+  fi
   version="$(chart_version_of "$chart")"
   if [[ "$PUSH" -eq 1 && "$changed" == "yes" ]]; then
     echo "DO: push ${version}"
-    push_chart "$chart" "$version"
+    if ! push_chart "$chart" "$version"; then
+      return 1
+    fi
   elif [[ "$PUSH" -eq 1 ]]; then
     echo "OK: ${version} annotation already matches; not repackaging"
   else
@@ -171,7 +200,9 @@ process_dir() {
   fi
   if [[ "$PUSH" -eq 1 ]]; then
     echo "DO: sign ${version}"
-    sign_chart "$version"
+    if ! sign_chart "$version"; then
+      return 1
+    fi
     echo "OK: signed ${version}"
   fi
 }
@@ -179,7 +210,11 @@ process_dir() {
 failures=0
 
 if [[ -n "$CHART" ]]; then
-  process_dir "$CHART" "$CHART"
+  if ! process_dir "$CHART" "$CHART"; then
+    echo "FAIL: ${CHART}" >&2
+    echo "DONE: ok=false"
+    exit 1
+  fi
   echo "DONE: ok=true"
   exit 0
 fi

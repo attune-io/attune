@@ -1471,6 +1471,15 @@ func matchStringScope(expr corev1.ScopedResourceSelectorRequirement, value strin
 }
 
 func podIsBestEffort(pod *corev1.Pod) bool {
+	switch pod.Status.QOSClass {
+	case corev1.PodQOSBestEffort:
+		return true
+	case corev1.PodQOSBurstable, corev1.PodQOSGuaranteed:
+		return false
+	}
+	if pod.Spec.Resources != nil && containerHasCPUOrMemory(*pod.Spec.Resources) {
+		return false
+	}
 	check := func(c corev1.Container) bool {
 		return containerHasCPUOrMemory(c.Resources)
 	}

@@ -703,8 +703,8 @@ func TestAcquireEvictionLock_SerializesSameKey(t *testing.T) {
 	go func() {
 		close(entering)
 		mu2 := r.acquireEvictionLock(key)
-		close(done)
 		r.releaseEvictionLock(key, mu2)
+		close(done)
 	}()
 	<-entering
 	select {
@@ -741,8 +741,8 @@ func TestEvictionLock_ReleaseGapDoesNotAdmitSecondAcquire(t *testing.T) {
 	got := make(chan struct{})
 	go func() {
 		mu2 := r.acquireEvictionLock(key)
-		close(got)
 		r.releaseEvictionLock(key, mu2)
+		close(got)
 	}()
 	select {
 	case <-got:

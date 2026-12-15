@@ -206,7 +206,9 @@ Before executing a resize, the controller performs two checks:
    is the change in the pod's quota charge (the larger of the regular
    init containers and the sum of the running containers, plus
    overhead), not one container's request by itself. Scopes are matched
-   against that planned pod, including `NotIn`. A
+   against that planned pod, including `NotIn`. BestEffort and
+   NotBestEffort follow `status.qosClass` when it is set, and otherwise
+   count pod-level resources as well as container CPU and memory. A
    `CrossNamespacePodAffinity` quota matches only a pod whose affinity
    or anti-affinity names another namespace. A
    `VolumeAttributesClass` quota is not applied to pods. If the charge

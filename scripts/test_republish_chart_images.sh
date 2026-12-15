@@ -18,6 +18,82 @@ echo "PLAN: classify republish-chart-images.sh"
 python3 "${ROOT}/scripts/test_repoint_chart_image.py"
 echo "OK: annotation rewrite unit tests"
 
+echo "DO: a failed helm push does not copy the chart"
+PUSH_TMP="$(mktemp -d)"
+mkdir -p "${PUSH_TMP}/attune" "${PUSH_TMP}/bin"
+cat > "${PUSH_TMP}/attune/Chart.yaml" << 'EOF'
+apiVersion: v2
+name: attune
+version: 0.0.1
+appVersion: "1.2.3"
+annotations:
+  artifacthub.io/images: |
+    - name: attune
+      image: ghcr.io/attune-io/attune:latest
+EOF
+cat > "${PUSH_TMP}/bin/helm" << 'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "helm $*" >> "${PUSH_LOG}"
+if [[ "${1:-}" == push ]]; then
+  exit 1
+fi
+if [[ "${1:-}" == template ]]; then
+  printf '%s\n' "image: ghcr.io/attune-io/attune:1.2.3"
+  exit 0
+fi
+if [[ "${1:-}" == package ]]; then
+  dest="."
+  prev=""
+  for arg in "$@"; do
+    if [[ "$prev" == "--destination" ]]; then
+      dest="$arg"
+    fi
+    prev="$arg"
+  done
+  printf 'x' > "${dest}/attune-0.0.1.tgz"
+  printf 'Successfully packaged chart and saved it to: %s/attune-0.0.1.tgz\n' "$dest"
+  exit 0
+fi
+exit 0
+EOF
+cat > "${PUSH_TMP}/bin/cosign" << 'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "cosign $*" >> "${PUSH_LOG}"
+exit 0
+EOF
+cat > "${PUSH_TMP}/bin/oras" << 'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "oras $*" >> "${PUSH_LOG}"
+exit 0
+EOF
+cat > "${PUSH_TMP}/bin/exists" << 'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+chmod +x "${PUSH_TMP}/bin/helm" "${PUSH_TMP}/bin/cosign" "${PUSH_TMP}/bin/oras" "${PUSH_TMP}/bin/exists"
+export PUSH_LOG="${PUSH_TMP}/log"
+set +e
+PATH="${PUSH_TMP}/bin:${PATH}" EXISTS_CMD="${PUSH_TMP}/bin/exists" bash "$SCRIPT" --chart "${PUSH_TMP}/attune" --push > "${PUSH_TMP}/out.txt" 2>&1
+push_status=$?
+set -e
+if [[ "$push_status" -eq 0 ]]; then
+  echo "FAIL: push failure exited 0"
+  cat "${PUSH_TMP}/out.txt"
+  echo "DONE: ok=false reason=push-failure-ok"
+  exit 1
+fi
+if grep -q 'DONE: ok=true' "${PUSH_TMP}/out.txt"; then
+  echo "FAIL: push failure printed DONE: ok=true"
+  echo "DONE: ok=false reason=push-failure-done"
+  exit 1
+fi
+if [[ -f "${PUSH_TMP}/log" ]] && grep -q 'oras cp' "${PUSH_TMP}/log"; then
+  echo "FAIL: failed push was followed by oras cp"
+  echo "DONE: ok=false reason=oras-after-push"
+  exit 1
+fi
+echo "OK: failed push stops before the copy"
+
 if ! command -v helm >/dev/null 2>&1; then
   echo "FAIL: helm is required"
   echo "DONE: ok=false reason=helm-missing"

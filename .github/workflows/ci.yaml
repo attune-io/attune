@@ -825,14 +825,40 @@ jobs:
             exit 1
           fi
 
+      # github.base_ref is set for pull_request only. merge_group and
+      # workflow_dispatch leave it empty. A skipped step leaves this
+      # job green, and CI Gate counts that green job as a pass.
       - name: Check CRD upgrade safety
-        if: github.base_ref != ''
+        if: >-
+          github.event_name == 'pull_request' ||
+          github.event_name == 'merge_group' ||
+          github.event_name == 'workflow_dispatch'
         env:
-          BASE_REF: ${{ github.base_ref }}
+          BASE_REF: ${{ (github.event_name == 'merge_group' && github.event.merge_group.base_sha) || (github.event_name == 'workflow_dispatch' && 'main') || github.base_ref }}
+          GITHUB_TOKEN: ${{ github.token }}
         shell: bash -Eeuo pipefail {0}
         run: |
-          git fetch --no-tags --depth=1 origin "refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
-          CRD_UPGRADE_BASE="origin/${BASE_REF}" bash hack/verify-crd-upgrade-safety.sh
+          if [ -z "${BASE_REF}" ]; then
+            echo "::error::CRD upgrade base is empty for ${GITHUB_EVENT_NAME}"
+            exit 1
+          fi
+          if [[ "${BASE_REF}" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            if [ -z "${GITHUB_TOKEN}" ]; then
+              echo "::error::GITHUB_TOKEN is empty; cannot fetch merge_group base SHA"
+              exit 1
+            fi
+            basic="$(printf 'x-access-token:%s' "${GITHUB_TOKEN}" | base64 -w 0)"
+            git \
+              -c protocol.version=2 \
+              -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${basic}" \
+              fetch --no-tags --depth=1 origin "${BASE_REF}"
+            upgrade_base="${BASE_REF}"
+          else
+            git fetch --no-tags --depth=1 origin \
+              "refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+            upgrade_base="origin/${BASE_REF}"
+          fi
+          CRD_UPGRADE_BASE="${upgrade_base}" bash hack/verify-crd-upgrade-safety.sh
 
       # Enforce tracked dist/install.yaml and dist/crds.yaml match current sources
       # (same check as make verify-quick). Release workflow also regenerates them.
@@ -1078,6 +1104,10 @@ jobs:
       - name: Lock CI build-once triggers
         shell: bash -Eeuo pipefail {0}
         run: bash scripts/test_ci_build_once.sh
+
+      - name: Lock CRD upgrade base
+        shell: bash -Eeuo pipefail {0}
+        run: bash scripts/test_crd_upgrade_ci_base.sh
 
   # Gate job: always runs, aggregates all conditional job results.
   # This is the ONLY required status check for branch protection,
