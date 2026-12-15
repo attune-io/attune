@@ -151,6 +151,11 @@ func removeTrackingAnnotations(pod *corev1.Pod) {
 			delete(pod.Annotations, annotationOriginalRestartCountPrefix+name)
 		}
 	}
+	delete(pod.Annotations, resize.AnnotationOriginalPodResources)
+	delete(pod.Annotations, resize.AnnotationOriginalPodCPURequest)
+	delete(pod.Annotations, resize.AnnotationOriginalPodMemoryRequest)
+	delete(pod.Annotations, resize.AnnotationOriginalPodCPULimit)
+	delete(pod.Annotations, resize.AnnotationOriginalPodMemoryLimit)
 	delete(pod.Annotations, annotationResizedAt)
 	delete(pod.Annotations, annotationResizedContainers)
 	delete(pod.Annotations, annotationResizedWorkload)
@@ -175,11 +180,16 @@ func (r *AttunePolicyReconciler) patchRemoveTrackingAnnotations(ctx context.Cont
 
 func trackingCleanupMergePatch(pod *corev1.Pod) ([]byte, error) {
 	anns := map[string]any{
-		annotationResizedAt:          nil,
-		annotationResizedContainers:  nil,
-		annotationResizedWorkload:    nil,
-		annotationResizeApplyPending: nil,
-		annotationPolicy:             nil,
+		annotationResizedAt:                       nil,
+		annotationResizedContainers:               nil,
+		annotationResizedWorkload:                 nil,
+		annotationResizeApplyPending:              nil,
+		annotationPolicy:                          nil,
+		resize.AnnotationOriginalPodResources:     nil,
+		resize.AnnotationOriginalPodCPURequest:    nil,
+		resize.AnnotationOriginalPodMemoryRequest: nil,
+		resize.AnnotationOriginalPodCPULimit:      nil,
+		resize.AnnotationOriginalPodMemoryLimit:   nil,
 	}
 	if names, ok := pod.Annotations[annotationResizedContainers]; ok {
 		for _, name := range strings.Split(names, ",") {
@@ -536,6 +546,8 @@ func (r *AttunePolicyReconciler) getRateWindow(policy *attunev1alpha1.AttunePoli
 	}
 	hw := r.parseHistoryWindow(policy)
 	if rw > hw {
+		r.emitEventOnce(policy, corev1.EventTypeWarning, "ConfigClamped", "config",
+			"rateWindow %s clamped to historyWindow %s", rw, hw)
 		rw = hw
 	}
 	return rw

@@ -95,8 +95,12 @@ after a CPU reduction means the new allocation is too low.
 ### Pod NotReady
 
 ```go
-if condition.Type == PodReady && condition.Status != ConditionTrue
+if condition.Type == PodReady && condition.Status != ConditionTrue &&
+   (condition.LastTransitionTime.IsZero() ||
+    !condition.LastTransitionTime.Before(ResizedAt))
 ```
+
+A Ready failure reverts only when the condition flipped after the resize.
 
 The pod's Ready condition is `False`, meaning readiness probes are failing.
 This check runs only after the observation period. A brief Ready=False
@@ -256,7 +260,11 @@ When a safety violation is detected:
 1. The monitor calls `RevertPod()`, which deep-copies the pod and sets the
    container resources back to the original values from the `ResizeRecord`.
 2. The revert uses `UpdateResize` (the same in-place mechanism), so no pod
-   restart occurs.
+   restart occurs. On that same `UpdateResize`, when `attune.io/original-pod-resources`
+   is present, `RevertPod` sets `spec.resources` back to the snapshotted pod-level
+   requests and limits, leaves the live envelope unchanged when that annotation
+   is missing or unparsable or the snapshot is still too small for another
+   container, and does not replace the envelope with the sum of container requests.
 3. When `templatePersistence.when=AfterSuccessfulResize` is enabled, the
    controller also restores the Deployment/StatefulSet template for that
    container from the pre-resize snapshot (`OriginalResources`). Restore

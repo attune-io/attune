@@ -1450,6 +1450,28 @@ func printEffectivePolicySummary(item unstructured.Unstructured, effective *attu
 	printEffectiveField("Memory per GiB-hour", "", memPrice, selected, memPriceInherited)
 	printEffectiveField("History window", getNestedString(item, "spec", "metricsSource", "historyWindow"), formatDurationPtr(effective.Spec.MetricsSource.HistoryWindow), selected, metricsDefaults != nil && metricsDefaults.HistoryWindow != nil)
 	printEffectiveField("Rate window", getNestedString(item, "spec", "metricsSource", "rateWindow"), formatDurationPtr(effective.Spec.MetricsSource.RateWindow), selected, metricsDefaults != nil && metricsDefaults.RateWindow != nil)
+	cpuRecording := effective.Spec.MetricsSource.CPURecordingMetric
+	if cpuRecording == "" {
+		cpuRecording = "none"
+	}
+	printEffectiveField(
+		"CPU recording metric",
+		getNestedString(item, "spec", "metricsSource", "cpuRecordingMetric"),
+		cpuRecording,
+		selected,
+		cpuRecording != "none" && metricsDefaults != nil && metricsDefaults.CPURecordingMetric != "",
+	)
+	memRecording := effective.Spec.MetricsSource.MemoryRecordingMetric
+	if memRecording == "" {
+		memRecording = "none"
+	}
+	printEffectiveField(
+		"Memory recording metric",
+		getNestedString(item, "spec", "metricsSource", "memoryRecordingMetric"),
+		memRecording,
+		selected,
+		memRecording != "none" && metricsDefaults != nil && metricsDefaults.MemoryRecordingMetric != "",
+	)
 	podAggEffective := effective.Spec.MetricsSource.PodAggregation
 	if podAggEffective == "" {
 		podAggEffective = attunev1alpha1.DefaultPodAggregation
@@ -1899,6 +1921,7 @@ type containerFieldOrigin struct {
 
 type containerSideOrigin struct {
 	percentile       containerFieldOrigin
+	minAllowed       containerFieldOrigin
 	maxAllowed       containerFieldOrigin
 	controlledValues containerFieldOrigin
 }
@@ -1906,6 +1929,7 @@ type containerSideOrigin struct {
 func newContainerSideOrigin(item unstructured.Unstructured, selected selectedDefaults, side string) containerSideOrigin {
 	return containerSideOrigin{
 		percentile:       containerFieldOriginFor(item, selected, side, "percentile"),
+		minAllowed:       containerFieldOriginFor(item, selected, side, "minAllowed"),
 		maxAllowed:       containerFieldOriginFor(item, selected, side, "maxAllowed"),
 		controlledValues: containerFieldOriginFor(item, selected, side, "controlledValues"),
 	}
@@ -1925,6 +1949,8 @@ func policySideSet(item unstructured.Unstructured, side, field string) bool {
 	case "percentile":
 		n, ok := nestedInt(item, "spec", side, "percentile")
 		return ok && n != 0
+	case "minAllowed":
+		return nestedPresent(item, "spec", side, "minAllowed")
 	case "maxAllowed":
 		return nestedPresent(item, "spec", side, "maxAllowed")
 	case "controlledValues":
@@ -2015,6 +2041,8 @@ func defaultsFieldSet(rc *attunev1alpha1.ResourceConfig, field string) bool {
 	switch field {
 	case "percentile":
 		return rc.Percentile != 0
+	case "minAllowed":
+		return rc.MinAllowed != nil
 	case "maxAllowed":
 		return rc.MaxAllowed != nil
 	case "controlledValues":
@@ -2027,6 +2055,8 @@ func defaultsFieldSet(rc *attunev1alpha1.ResourceConfig, field string) bool {
 func printContainerPolicySide(label string, rc attunev1alpha1.ResourceConfig, sources attunev1alpha1.ContainerPolicyFieldSources, builtinPercentile int32, origin containerSideOrigin) {
 	pctValue, pctSource, pctConfigured := formatContainerPercentile(rc.Percentile, sources.Percentile, builtinPercentile, origin.percentile)
 	fmt.Printf("      %s percentile: %s (source: %s, configured: %s)\n", label, pctValue, pctSource, pctConfigured)
+	minValue, minSource, minConfigured := formatContainerMin(label, rc.MinAllowed, sources.MinAllowed, origin.minAllowed)
+	fmt.Printf("      %s min allowed: %s (source: %s, configured: %s)\n", label, minValue, minSource, minConfigured)
 	maxValue, maxSource, maxConfigured := formatContainerMax(rc.MaxAllowed, sources.MaxAllowed, origin.maxAllowed)
 	fmt.Printf("      %s max allowed: %s (source: %s, configured: %s)\n", label, maxValue, maxSource, maxConfigured)
 	cvValue, cvSource, cvConfigured := formatContainerControlledValues(rc.ControlledValues, sources.ControlledValues, origin.controlledValues)
@@ -2045,6 +2075,25 @@ func formatContainerPercentile(value int32, source attunev1alpha1.ContainerPolic
 		return strconv.FormatInt(int64(builtin), 10), sourceBuiltInContainer, unsetValue
 	}
 	shown := strconv.FormatInt(int64(value), 10)
+	return shown, policyBlockSource(origin), shown
+}
+
+func formatContainerMin(label string, value *resource.Quantity, source attunev1alpha1.ContainerPolicySource, origin containerFieldOrigin) (effective, src, configured string) {
+	floor := attunev1alpha1.DefaultCPUBoundsMin.String()
+	if label == "Memory" {
+		floor = attunev1alpha1.DefaultMemoryBoundsMin.String()
+	}
+	if source == attunev1alpha1.ContainerPolicySourceContainer || source == attunev1alpha1.ContainerPolicySourceWildcard {
+		if value == nil {
+			return floor, string(source), unsetValue
+		}
+		shown := value.String()
+		return shown, string(source), shown
+	}
+	if value == nil {
+		return floor, sourceBuiltInContainer, unsetValue
+	}
+	shown := value.String()
 	return shown, policyBlockSource(origin), shown
 }
 

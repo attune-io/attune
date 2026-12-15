@@ -1310,6 +1310,11 @@ func (r *AttunePolicyReconciler) resizeContainer(
 		}
 	}
 	if reason, err := r.persistResizeAnnotations(ctx, pod, containerRec, policy.Name, workloadName, now, restartCount, oomStamp); err != nil {
+		// Tracking was not written. Stamp the pre-resize envelope so
+		// this revert, or a later one if it fails, can put it back.
+		// An earlier container may already own the open window's snapshot.
+		// A successful revert of this container must not delete that copy.
+		ownsSnapshot := r.patchOriginalPodEnvelope(ctx, pod)
 		if revert(reason) {
 			// Revert did not land. One tracking write records the resize that is still applied.
 			if _, trackErr := r.writeResizeTracking(ctx, pod, containerRec, policy.Name, workloadName, now, restartCount, oomStamp); trackErr != nil {
@@ -1318,6 +1323,9 @@ func (r *AttunePolicyReconciler) resizeContainer(
 			}
 			keepQuota = true
 			return history, resizeOutcomeInPlace
+		}
+		if ownsSnapshot {
+			r.clearOriginalPodEnvelope(ctx, pod)
 		}
 		return history, resizeOutcomeNone
 	}
@@ -1474,13 +1482,21 @@ func (r *AttunePolicyReconciler) writeResizeTracking(
 		freshPod.Annotations[annotationOriginalMemoryLimitPrefix+containerRec.Name] = current.MemoryLimit.String()
 	}
 	freshPod.Annotations[annotationOriginalRestartCountPrefix+containerRec.Name] = strconv.FormatInt(int64(restartCount), 10)
+	observationOpen := beforeAnn[annotationResizedAt] != ""
+	sets, clears := resize.PodEnvelopePatch(pod, beforeAnn, r.inPlacePodLevelResources(), observationOpen)
+	for k, v := range sets {
+		freshPod.Annotations[k] = v
+	}
+	for _, k := range clears {
+		delete(freshPod.Annotations, k)
+	}
 	if oomStamp != "" {
 		if key, keyOK := oomBumpKey(containerRec.Name); keyOK {
 			freshPod.Annotations[key] = oomStamp
 		}
 	}
 
-	raw, err := resizeTrackingMergePatch(beforeAnn, beforeLabels, freshPod)
+	raw, err := resizeTrackingMergePatch(beforeAnn, beforeLabels, freshPod, clears)
 	if err != nil {
 		return freshPod, err
 	}
@@ -1494,12 +1510,15 @@ func (r *AttunePolicyReconciler) writeResizeTracking(
 // would delete a key, so unchanged keys are omitted rather than copied.
 // Copying the whole map would overwrite a concurrent annotation update
 // with the Get snapshot.
-func resizeTrackingMergePatch(beforeAnn, beforeLabels map[string]string, pod *corev1.Pod) ([]byte, error) {
+func resizeTrackingMergePatch(beforeAnn, beforeLabels map[string]string, pod *corev1.Pod, clears []string) ([]byte, error) {
 	anns := map[string]any{}
 	for k, v := range pod.Annotations {
 		if beforeAnn[k] != v {
 			anns[k] = v
 		}
+	}
+	for _, k := range clears {
+		anns[k] = nil
 	}
 	labels := map[string]any{}
 	for k, v := range pod.Labels {
@@ -1602,6 +1621,19 @@ func trackingAnnotationsApplied(got, intended *corev1.Pod, container string) boo
 	if lim := intended.Annotations[annotationOriginalMemoryLimitPrefix+container]; lim != "" &&
 		got.Annotations[annotationOriginalMemoryLimitPrefix+container] != lim {
 		return false
+	}
+	if intended.Annotations[resize.AnnotationOriginalPodResources] != "" {
+		for _, k := range []string{
+			resize.AnnotationOriginalPodResources,
+			resize.AnnotationOriginalPodCPURequest,
+			resize.AnnotationOriginalPodMemoryRequest,
+			resize.AnnotationOriginalPodCPULimit,
+			resize.AnnotationOriginalPodMemoryLimit,
+		} {
+			if got.Annotations[k] != intended.Annotations[k] {
+				return false
+			}
+		}
 	}
 	if !resizedContainersContains(got.Annotations[annotationResizedContainers], container) {
 		return false
@@ -2197,6 +2229,58 @@ func (r *AttunePolicyReconciler) shouldSkipResize(
 
 func (r *AttunePolicyReconciler) inPlacePodLevelResources() bool {
 	return r.Capabilities != nil && r.Capabilities.InPlacePodLevelResources
+}
+
+// patchOriginalPodEnvelope writes the pre-resize envelope snapshot when
+// persist failed before writeResizeTracking. It reports true only when
+// this call stored a snapshot and the observation window was not already
+// open. A failed patch is logged and returns false. The next successful
+// persist refreshes a leftover marker because resized-at is still absent.
+func (r *AttunePolicyReconciler) patchOriginalPodEnvelope(ctx context.Context, pre *corev1.Pod) bool {
+	if pre == nil || r.Clientset == nil || r.Client == nil {
+		return false
+	}
+	logger := log.FromContext(ctx)
+	live, err := r.Clientset.CoreV1().Pods(pre.Namespace).Get(ctx, pre.Name, metav1.GetOptions{})
+	if err != nil {
+		logger.Error(err, "Failed to read pod before envelope snapshot", "pod", pre.Name)
+		return false
+	}
+	observationOpen := live.Annotations[annotationResizedAt] != ""
+	sets, clears := resize.PodEnvelopePatch(pre, live.Annotations, r.inPlacePodLevelResources(), observationOpen)
+	if len(sets) == 0 && len(clears) == 0 {
+		return false
+	}
+	anns := map[string]any{}
+	for k, v := range sets {
+		anns[k] = v
+	}
+	for _, k := range clears {
+		anns[k] = nil
+	}
+	if err := r.patchMergeAnnotations(ctx, pre, anns); err != nil {
+		logger.Error(err, "Failed to patch original pod envelope", "pod", pre.Name)
+		return false
+	}
+	return !observationOpen
+}
+
+// clearOriginalPodEnvelope drops a snapshot written only for a
+// persist-failure revert that succeeded. Tracking was not kept.
+func (r *AttunePolicyReconciler) clearOriginalPodEnvelope(ctx context.Context, pod *corev1.Pod) {
+	if pod == nil || r.Client == nil {
+		return
+	}
+	err := r.patchMergeAnnotations(ctx, pod, map[string]any{
+		resize.AnnotationOriginalPodResources:     nil,
+		resize.AnnotationOriginalPodCPURequest:    nil,
+		resize.AnnotationOriginalPodMemoryRequest: nil,
+		resize.AnnotationOriginalPodCPULimit:      nil,
+		resize.AnnotationOriginalPodMemoryLimit:   nil,
+	})
+	if err != nil {
+		log.FromContext(ctx).Error(err, "Failed to clear original pod envelope after persist-failure revert", "pod", pod.Name)
+	}
 }
 
 func (r *AttunePolicyReconciler) evaluatePodEnvelope(

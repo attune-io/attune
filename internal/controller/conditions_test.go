@@ -35,6 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	kubefake "k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -42,6 +43,7 @@ import (
 	attunev1alpha1 "github.com/attune-io/attune/api/v1alpha1"
 	"github.com/attune-io/attune/internal/lifecycle"
 	"github.com/attune-io/attune/internal/safety"
+	pkgdefaults "github.com/attune-io/attune/pkg/defaults"
 )
 
 // ---------- Resizing condition ----------
@@ -1452,6 +1454,104 @@ func TestGetRateWindow_QueryStepFallbackKeeps30sFloor(t *testing.T) {
 	}
 	got := r.getRateWindow(policy)
 	assert.Equal(t, 30*time.Second, got, "unset rateWindow must not inherit a 10s queryStep")
+}
+
+func TestGetRateWindow_InheritedHistoryClamps(t *testing.T) {
+	r := NewAttunePolicyReconciler()
+	recorder := events.NewFakeRecorder(10)
+	r.Recorder = recorder
+
+	policy := &attunev1alpha1.AttunePolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default", UID: "uid-rate"},
+		Spec: attunev1alpha1.AttunePolicySpec{
+			MetricsSource: attunev1alpha1.MetricsSource{
+				RateWindow: &metav1.Duration{Duration: 2 * time.Hour},
+			},
+		},
+	}
+	defaults := &attunev1alpha1.AttuneDefaults{
+		ObjectMeta: metav1.ObjectMeta{Name: "cluster"},
+		Spec: attunev1alpha1.AttuneDefaultsSpec{
+			MetricsSource: &attunev1alpha1.MetricsSource{
+				HistoryWindow: &metav1.Duration{Duration: time.Hour},
+			},
+		},
+	}
+	inherited := pkgdefaults.MergeDefaults(policy, defaults)
+	assert.Contains(t, inherited, "historyWindow")
+
+	got := r.getRateWindow(policy)
+	assert.Equal(t, time.Hour, got)
+	select {
+	case event := <-recorder.Events:
+		assert.Contains(t, event, "ConfigClamped")
+		assert.Contains(t, event, "rateWindow 2h0m0s clamped to historyWindow 1h0m0s")
+	default:
+		t.Fatal("expected ConfigClamped for inherited history")
+	}
+	r.getRateWindow(policy)
+	select {
+	case event := <-recorder.Events:
+		t.Fatalf("duplicate clamp event: %s", event)
+	default:
+	}
+
+	t.Run("long inherited history stays", func(t *testing.T) {
+		rec := events.NewFakeRecorder(10)
+		rr := NewAttunePolicyReconciler()
+		rr.Recorder = rec
+		longPolicy := &attunev1alpha1.AttunePolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default", UID: "uid-long"},
+			Spec: attunev1alpha1.AttunePolicySpec{
+				MetricsSource: attunev1alpha1.MetricsSource{
+					RateWindow: &metav1.Duration{Duration: 200 * time.Hour},
+				},
+			},
+		}
+		longDefaults := &attunev1alpha1.AttuneDefaults{
+			Spec: attunev1alpha1.AttuneDefaultsSpec{
+				MetricsSource: &attunev1alpha1.MetricsSource{
+					HistoryWindow: &metav1.Duration{Duration: 336 * time.Hour},
+				},
+			},
+		}
+		pkgdefaults.MergeDefaults(longPolicy, longDefaults)
+		assert.Equal(t, 200*time.Hour, rr.getRateWindow(longPolicy))
+		select {
+		case event := <-rec.Events:
+			t.Fatalf("unexpected clamp event: %s", event)
+		default:
+		}
+	})
+
+	t.Run("policy history wins", func(t *testing.T) {
+		rec := events.NewFakeRecorder(10)
+		rr := NewAttunePolicyReconciler()
+		rr.Recorder = rec
+		own := &attunev1alpha1.AttunePolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default", UID: "uid-own"},
+			Spec: attunev1alpha1.AttunePolicySpec{
+				MetricsSource: attunev1alpha1.MetricsSource{
+					HistoryWindow: &metav1.Duration{Duration: 4 * time.Hour},
+					RateWindow:    &metav1.Duration{Duration: 2 * time.Hour},
+				},
+			},
+		}
+		short := &attunev1alpha1.AttuneDefaults{
+			Spec: attunev1alpha1.AttuneDefaultsSpec{
+				MetricsSource: &attunev1alpha1.MetricsSource{
+					HistoryWindow: &metav1.Duration{Duration: time.Hour},
+				},
+			},
+		}
+		pkgdefaults.MergeDefaults(own, short)
+		assert.Equal(t, 2*time.Hour, rr.getRateWindow(own))
+		select {
+		case event := <-rec.Events:
+			t.Fatalf("unexpected clamp event: %s", event)
+		default:
+		}
+	})
 }
 
 // ---------- emitEventOnce suppression ----------

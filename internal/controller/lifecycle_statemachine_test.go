@@ -28,6 +28,7 @@ import (
 
 	attunev1alpha1 "github.com/attune-io/attune/api/v1alpha1"
 	"github.com/attune-io/attune/internal/lifecycle"
+	"github.com/attune-io/attune/internal/resize"
 )
 
 const smObservation = 5 * time.Minute
@@ -125,6 +126,8 @@ func (sm *safetyLifecycleSM) ApplyResize(t *rapid.T) {
 	sm.pod.Annotations[annotationOriginalCPUPrefix+"app"] = sm.origCPU.String()
 	sm.pod.Annotations[annotationOriginalMemoryPrefix+"app"] = "512Mi"
 	sm.pod.Annotations[annotationOriginalRestartCountPrefix+"app"] = "0"
+	sm.pod.Annotations[resize.AnnotationOriginalPodResources] = "true"
+	sm.pod.Annotations[resize.AnnotationOriginalPodCPURequest] = sm.origCPU.String()
 	sm.pod.Spec.Containers[0].Resources.Requests[corev1.ResourceCPU] = resource.MustParse("250m")
 }
 
@@ -172,6 +175,13 @@ func trackingKeysPresent(pod *corev1.Pod) bool {
 			strings.HasPrefix(k, annotationOriginalCPULimitPrefix) ||
 			strings.HasPrefix(k, annotationOriginalMemoryLimitPrefix) ||
 			strings.HasPrefix(k, annotationOriginalRestartCountPrefix) {
+			return true
+		}
+		if k == resize.AnnotationOriginalPodResources ||
+			k == resize.AnnotationOriginalPodCPURequest ||
+			k == resize.AnnotationOriginalPodMemoryRequest ||
+			k == resize.AnnotationOriginalPodCPULimit ||
+			k == resize.AnnotationOriginalPodMemoryLimit {
 			return true
 		}
 	}
