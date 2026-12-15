@@ -828,6 +828,52 @@ func TestRevertPod_MemoryLimitDecreaseOnV134(t *testing.T) {
 	t.Fatal("UpdateResize should have been called")
 }
 
+func TestRevertPod_RequestsOnlyRestoresRequestAboveLiveLimit(t *testing.T) {
+	original := corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("500m"),
+			corev1.ResourceMemory: resource.MustParse("256Mi"),
+		},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-pod", Namespace: "default"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{
+				Name: "app",
+				Resources: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("100m"),
+						corev1.ResourceMemory: resource.MustParse("128Mi"),
+					},
+					Limits: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("100m"),
+						corev1.ResourceMemory: resource.MustParse("128Mi"),
+					},
+				},
+			}},
+		},
+	}
+	clientset := fake.NewSimpleClientset(pod)
+	monitor := NewMonitor(clientset, testr.New(t))
+	monitor.AllowInPlaceMemoryDecrease = true
+	require.NoError(t, monitor.RevertPod(context.Background(), ResizeRecord{
+		PodName:           "test-pod",
+		Namespace:         "default",
+		Container:         "app",
+		OriginalResources: original,
+	}))
+	for _, a := range clientset.Actions() {
+		if a.GetVerb() == "update" && a.GetSubresource() == "resize" {
+			updated := a.(k8stesting.UpdateAction).GetObject().(*corev1.Pod)
+			got := updated.Spec.Containers[0].Resources
+			assert.True(t, got.Requests.Cpu().Equal(resource.MustParse("500m")), got.Requests.Cpu().String())
+			assert.True(t, got.Requests.Memory().Equal(resource.MustParse("256Mi")), got.Requests.Memory().String())
+			return
+		}
+	}
+	t.Fatal("UpdateResize should have been called")
+}
+
 func TestRevertPod_GuaranteedQoSPreservedOnMemoryClamp(t *testing.T) {
 	// When a Guaranteed pod (requests == limits) is reverted and the memory
 	// limit is clamped (cannot decrease on K8s v1.33+), the memory request

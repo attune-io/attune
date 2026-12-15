@@ -945,6 +945,31 @@ func TestMergeResources_ClampsRequestToLeftoverLiveLimit(t *testing.T) {
 		"leftover CPU limit must stay 200m, got %s", merged.Limits.Cpu().String())
 }
 
+func TestRaiseInheritedLimitToRequest_RestoresRequestAboveLiveLimit(t *testing.T) {
+	live := corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("100m"),
+			corev1.ResourceMemory: resource.MustParse("128Mi"),
+		},
+		Limits: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("100m"),
+			corev1.ResourceMemory: resource.MustParse("128Mi"),
+		},
+	}
+	original := corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("500m"),
+			corev1.ResourceMemory: resource.MustParse("256Mi"),
+		},
+	}
+	raised := RaiseInheritedLimitToRequest(live, original, original)
+	merged := MergeResources(live, raised)
+	assert.True(t, merged.Requests.Cpu().Equal(resource.MustParse("500m")))
+	assert.True(t, merged.Requests.Memory().Equal(resource.MustParse("256Mi")))
+	assert.True(t, merged.Limits.Cpu().Equal(resource.MustParse("500m")))
+	assert.True(t, merged.Limits.Memory().Equal(resource.MustParse("256Mi")))
+}
+
 func TestMergeResources_PreservesExtendedRequests(t *testing.T) {
 	gpu := corev1.ResourceName("nvidia.com/gpu")
 	huge := corev1.ResourceName("hugepages-2Mi")
