@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 func qty(t *testing.T, s string) resource.Quantity {
@@ -789,4 +790,153 @@ func TestDecideCreateEnvelope(t *testing.T) {
 		assert.True(t, got.Raised.Limits.Cpu().Equal(qty(t, "300m")),
 			"must not lift the 300m user cap, got %s", got.Raised.Limits.Cpu().String())
 	})
+}
+
+func TestPodEnvelopePatch(t *testing.T) {
+	t.Parallel()
+	pre := &corev1.Pod{
+		Spec: corev1.PodSpec{
+			Resources: &corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{
+					corev1.ResourceCPU:    qty(t, "500m"),
+					corev1.ResourceMemory: qty(t, "0"),
+				},
+				Limits: corev1.ResourceList{
+					corev1.ResourceMemory: qty(t, "1Gi"),
+				},
+			},
+		},
+	}
+
+	t.Run("first write copies the pre-resize envelope", func(t *testing.T) {
+		t.Parallel()
+		sets, clears := PodEnvelopePatch(pre, map[string]string{}, true, false)
+		assert.Equal(t, "true", sets[AnnotationOriginalPodResources])
+		assert.Equal(t, "500m", sets[AnnotationOriginalPodCPURequest])
+		assert.Equal(t, "0", sets[AnnotationOriginalPodMemoryRequest])
+		assert.Equal(t, "1Gi", sets[AnnotationOriginalPodMemoryLimit])
+		_, hasCPULimit := sets[AnnotationOriginalPodCPULimit]
+		assert.False(t, hasCPULimit)
+		assert.Empty(t, clears)
+	})
+
+	t.Run("open observation keeps the existing snapshot", func(t *testing.T) {
+		t.Parallel()
+		live := map[string]string{AnnotationOriginalPodResources: "true"}
+		sets, clears := PodEnvelopePatch(pre, live, true, true)
+		assert.Empty(t, sets)
+		assert.Empty(t, clears)
+	})
+
+	t.Run("residue without resized-at replaces and clears a dropped limit", func(t *testing.T) {
+		t.Parallel()
+		live := map[string]string{
+			AnnotationOriginalPodResources: "true",
+			AnnotationOriginalPodCPULimit:  "2",
+		}
+		sets, clears := PodEnvelopePatch(pre, live, true, false)
+		assert.Equal(t, "500m", sets[AnnotationOriginalPodCPURequest])
+		_, hasCPULimit := sets[AnnotationOriginalPodCPULimit]
+		assert.False(t, hasCPULimit)
+		assert.Equal(t, []string{AnnotationOriginalPodCPULimit}, clears)
+	})
+
+	t.Run("nil envelope writes nothing", func(t *testing.T) {
+		t.Parallel()
+		sets, clears := PodEnvelopePatch(&corev1.Pod{}, nil, true, false)
+		assert.Nil(t, sets)
+		assert.Nil(t, clears)
+	})
+
+	t.Run("in-place off writes nothing", func(t *testing.T) {
+		t.Parallel()
+		sets, clears := PodEnvelopePatch(pre, nil, false, false)
+		assert.Nil(t, sets)
+		assert.Nil(t, clears)
+	})
+}
+
+func TestRestoredPodEnvelope(t *testing.T) {
+	t.Parallel()
+
+	headroom := originalSnapshotPod(t, "500m", "512Mi", "1", "1Gi", "900m", "2Gi")
+	got, reason, err := RestoredPodEnvelope(headroom)
+	require.NoError(t, err)
+	assert.Equal(t, EnvelopeRestoreRestored, reason)
+	require.NotNil(t, got)
+	assert.True(t, got.Requests[corev1.ResourceCPU].Equal(qty(t, "500m")))
+	assert.True(t, got.Requests[corev1.ResourceMemory].Equal(qty(t, "512Mi")))
+	assert.True(t, got.Limits[corev1.ResourceCPU].Equal(qty(t, "1")))
+	assert.True(t, got.Limits[corev1.ResourceMemory].Equal(qty(t, "1Gi")))
+	assert.True(t, got.Requests[corev1.ResourceEphemeralStorage].Equal(qty(t, "1Gi")))
+	assert.False(t, got.Requests[corev1.ResourceCPU].Equal(qty(t, "300m")))
+	assert.False(t, got.Requests[corev1.ResourceCPU].Equal(qty(t, "900m")))
+
+	sibling := originalSnapshotPod(t, "500m", "512Mi", "1", "1Gi", "900m", "2Gi")
+	sibling.Spec.Containers[1].Resources.Requests[corev1.ResourceCPU] = qty(t, "800m")
+	got, reason, err = RestoredPodEnvelope(sibling)
+	require.NoError(t, err)
+	assert.Equal(t, EnvelopeRestoreExceeds, reason)
+	assert.Nil(t, got)
+
+	missing := originalSnapshotPod(t, "500m", "512Mi", "1", "1Gi", "900m", "2Gi")
+	delete(missing.Annotations, AnnotationOriginalPodResources)
+	got, reason, err = RestoredPodEnvelope(missing)
+	require.NoError(t, err)
+	assert.Equal(t, EnvelopeRestoreMissing, reason)
+	assert.Nil(t, got)
+
+	bad := originalSnapshotPod(t, "500m", "512Mi", "1", "1Gi", "900m", "2Gi")
+	bad.Annotations[AnnotationOriginalPodCPURequest] = "not-a-quantity"
+	got, reason, err = RestoredPodEnvelope(bad)
+	require.Error(t, err)
+	assert.Equal(t, EnvelopeRestoreMalformed, reason)
+	assert.Nil(t, got)
+
+	cleared := originalSnapshotPod(t, "500m", "512Mi", "1", "1Gi", "900m", "2Gi")
+	delete(cleared.Annotations, AnnotationOriginalPodCPURequest)
+	got, reason, err = RestoredPodEnvelope(cleared)
+	require.NoError(t, err)
+	assert.Equal(t, EnvelopeRestoreRestored, reason)
+	require.NotNil(t, got)
+	_, hasCPU := got.Requests[corev1.ResourceCPU]
+	assert.False(t, hasCPU, "snapshot omits a CPU request RaiseToCover had added")
+	assert.True(t, got.Requests[corev1.ResourceMemory].Equal(qty(t, "512Mi")))
+	assert.True(t, got.Requests[corev1.ResourceEphemeralStorage].Equal(qty(t, "1Gi")))
+}
+
+func originalSnapshotPod(t *testing.T, snapCPU, snapMem, snapCPULim, snapMemLim, liveCPU, liveMem string) *corev1.Pod {
+	t.Helper()
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+			AnnotationOriginalPodResources:     "true",
+			AnnotationOriginalPodCPURequest:    snapCPU,
+			AnnotationOriginalPodMemoryRequest: snapMem,
+			AnnotationOriginalPodCPULimit:      snapCPULim,
+			AnnotationOriginalPodMemoryLimit:   snapMemLim,
+		}},
+		Spec: corev1.PodSpec{
+			Resources: &corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{
+					corev1.ResourceCPU:              qty(t, liveCPU),
+					corev1.ResourceMemory:           qty(t, liveMem),
+					corev1.ResourceEphemeralStorage: qty(t, "1Gi"),
+				},
+				Limits: corev1.ResourceList{
+					corev1.ResourceCPU:    qty(t, "2"),
+					corev1.ResourceMemory: qty(t, "3Gi"),
+				},
+			},
+			Containers: []corev1.Container{
+				{Name: "app", Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
+					corev1.ResourceCPU:    qty(t, "200m"),
+					corev1.ResourceMemory: qty(t, "256Mi"),
+				}}},
+				{Name: "sidecar", Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
+					corev1.ResourceCPU:    qty(t, "100m"),
+					corev1.ResourceMemory: qty(t, "128Mi"),
+				}}},
+			},
+		},
+	}
 }

@@ -447,18 +447,29 @@ func (m *Monitor) CheckNonCritical(ctx context.Context, pod *corev1.Pod, record 
 		}
 	}
 
-	// Check the pod Ready condition.
+	// NotReady reverts only when this resize can explain the flip.
+	// A zero LastTransitionTime is unknown, so it still reverts.
+	// A time before ResizedAt is a probe that was already red.
 	for _, condition := range pod.Status.Conditions {
-		if condition.Type == corev1.PodReady {
-			if condition.Status != corev1.ConditionTrue {
-				return SafetyVerdict{
-					Safe:    false,
-					Reason:  "notready",
-					Message: fmt.Sprintf("pod %s/%s is not ready", record.Namespace, record.PodName),
-				}, nil
-			}
-			break
+		if condition.Type != corev1.PodReady {
+			continue
 		}
+		flipped := condition.LastTransitionTime.IsZero() ||
+			!condition.LastTransitionTime.Time.Before(record.ResizedAt)
+		if condition.Status != corev1.ConditionTrue && flipped {
+			return SafetyVerdict{
+				Safe:    false,
+				Reason:  "notready",
+				Message: fmt.Sprintf("pod %s/%s is not ready", record.Namespace, record.PodName),
+			}, nil
+		}
+		if condition.Status != corev1.ConditionTrue && !flipped {
+			m.logger.V(1).Info("Pod Ready was already not True before resize, not reverting",
+				"pod", record.PodName, "namespace", record.Namespace,
+				"lastTransitionTime", condition.LastTransitionTime.Time,
+				"resizedAt", record.ResizedAt)
+		}
+		break
 	}
 
 	return SafetyVerdict{Safe: true, ThrottleDeferred: throttleDeferred, SLODeferred: sloDeferred}, nil
@@ -641,28 +652,7 @@ func (m *Monitor) RevertPod(ctx context.Context, record ResizeRecord) error {
 				"pod", record.PodName, "namespace", record.Namespace,
 				"container", record.Container, "request", revertTarget.Requests.Memory().String())
 		}
-		found := false
-		var before, applied corev1.ResourceRequirements
-		for i, c := range updated.Spec.InitContainers {
-			if c.Name == record.Container {
-				before = c.Resources
-				applied = resize.MergeResources(c.Resources, revertTarget)
-				updated.Spec.InitContainers[i].Resources = applied
-				found = true
-				break
-			}
-		}
-		if !found {
-			for i, c := range updated.Spec.Containers {
-				if c.Name == record.Container {
-					before = c.Resources
-					applied = resize.MergeResources(c.Resources, revertTarget)
-					updated.Spec.Containers[i].Resources = applied
-					found = true
-					break
-				}
-			}
-		}
+		before, applied, found := mergeContainerResources(updated, record.Container, revertTarget)
 		if !found {
 			m.logger.Info("container not found in pod, skipping revert",
 				"pod", record.PodName, "namespace", record.Namespace,
@@ -685,7 +675,52 @@ func (m *Monitor) RevertPod(ctx context.Context, record ResizeRecord) error {
 		}
 		m.logger.Info("reverting pod resize", logFields...)
 
+		envelopeChanged := false
+		restored, envReason, parseErr := resize.RestoredPodEnvelope(updated)
+		switch envReason {
+		case resize.EnvelopeRestoreRestored:
+			m.logger.Info("restored pod-level envelope",
+				"pod", record.PodName,
+				"namespace", record.Namespace,
+				"container", record.Container,
+				"liveCPURequest", envelopeRequestString(updated.Spec.Resources, corev1.ResourceCPU),
+				"liveMemoryRequest", envelopeRequestString(updated.Spec.Resources, corev1.ResourceMemory),
+				"snapshotCPURequest", envelopeRequestString(restored, corev1.ResourceCPU),
+				"snapshotMemoryRequest", envelopeRequestString(restored, corev1.ResourceMemory),
+			)
+			updated.Spec.Resources = restored
+			envelopeChanged = true
+		case resize.EnvelopeRestoreMissing:
+			m.logger.Info("pod-level envelope snapshot missing; leaving spec.resources",
+				"pod", record.PodName, "namespace", record.Namespace, "container", record.Container)
+		case resize.EnvelopeRestoreMalformed:
+			m.logger.Info("pod-level envelope annotations malformed; leaving spec.resources",
+				"pod", record.PodName, "namespace", record.Namespace, "container", record.Container,
+				"error", parseErr)
+		case resize.EnvelopeRestoreExceeds:
+			m.logger.Info("pod-level envelope still exceeded after container revert; leaving spec.resources",
+				"pod", record.PodName, "namespace", record.Namespace, "container", record.Container)
+		}
+
 		_, err = m.client.CoreV1().Pods(record.Namespace).UpdateResize(ctx, record.PodName, updated, metav1.UpdateOptions{})
+		if apierrors.IsInvalid(err) && envelopeChanged {
+			m.logger.Info("pod-level envelope restore rejected; retrying container revert only",
+				"pod", record.PodName, "namespace", record.Namespace, "container", record.Container)
+			fresh, getErr := m.client.CoreV1().Pods(record.Namespace).Get(ctx, record.PodName, metav1.GetOptions{})
+			if getErr != nil {
+				return fmt.Errorf("getting pod for container-only revert %s/%s: %w", record.Namespace, record.PodName, getErr)
+			}
+			only := fresh.DeepCopy()
+			var ok bool
+			before, applied, ok = mergeContainerResources(only, record.Container, revertTarget)
+			if !ok {
+				m.logger.Info("container not found in pod, skipping revert",
+					"pod", record.PodName, "namespace", record.Namespace,
+					"container", record.Container)
+				return nil
+			}
+			_, err = m.client.CoreV1().Pods(record.Namespace).UpdateResize(ctx, record.PodName, only, metav1.UpdateOptions{})
+		}
 		if err != nil && !apierrors.IsConflict(err) && found && !resize.ResourceRequirementsEqual(before, applied) {
 			confirm = applied.DeepCopy()
 		} else {
@@ -709,6 +744,40 @@ func (m *Monitor) RevertPod(ctx context.Context, record ResizeRecord) error {
 		}
 	}
 	return err
+}
+
+func mergeContainerResources(pod *corev1.Pod, name string, target corev1.ResourceRequirements) (before, applied corev1.ResourceRequirements, found bool) {
+	if pod == nil {
+		return corev1.ResourceRequirements{}, corev1.ResourceRequirements{}, false
+	}
+	for i, c := range pod.Spec.InitContainers {
+		if c.Name == name {
+			before = c.Resources
+			applied = resize.MergeResources(c.Resources, target)
+			pod.Spec.InitContainers[i].Resources = applied
+			return before, applied, true
+		}
+	}
+	for i, c := range pod.Spec.Containers {
+		if c.Name == name {
+			before = c.Resources
+			applied = resize.MergeResources(c.Resources, target)
+			pod.Spec.Containers[i].Resources = applied
+			return before, applied, true
+		}
+	}
+	return corev1.ResourceRequirements{}, corev1.ResourceRequirements{}, false
+}
+
+func envelopeRequestString(env *corev1.ResourceRequirements, res corev1.ResourceName) string {
+	if env == nil || env.Requests == nil {
+		return ""
+	}
+	q, ok := env.Requests[res]
+	if !ok {
+		return ""
+	}
+	return q.String()
 }
 
 func containerResources(pod *corev1.Pod, name string) (corev1.ResourceRequirements, bool) {

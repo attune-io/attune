@@ -19,6 +19,7 @@ package main
 import (
 	"io"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -103,7 +104,9 @@ func TestPrintEffectivePolicySummary_ContainerPolicies(t *testing.T) {
 		assert.Contains(t, got, "  Container policies:")
 		assert.Contains(t, got, "    sidecar:")
 		assert.Contains(t, got, "      CPU percentile: 95 (source: policy, configured: 95)")
+		assert.Contains(t, got, "      CPU min allowed: 1m (source: built-in, configured: <unset>)")
 		assert.Contains(t, got, "      CPU max allowed: 200m (source: container, configured: 200m)")
+		assert.Contains(t, got, "      Memory min allowed: 4Mi (source: built-in, configured: <unset>)")
 		assert.Contains(t, got, "      CPU controlled values: RequestsOnly (source: built-in, configured: <unset>)")
 		assert.Contains(t, got, "      Memory percentile: 99 (source: policy, configured: 99)")
 		assert.Contains(t, got, "      Memory max allowed: none (source: built-in, configured: <unset>)")
@@ -318,5 +321,151 @@ func TestPrintEffectivePolicySummary_ContainerPolicies(t *testing.T) {
 		got := capture(emptyItem, policy, selectedDefaults{defaults: defaults, source: sourceNamespace})
 		assert.Contains(t, got, "      CPU max allowed: 200m (source: container, configured: 200m)")
 		assert.NotContains(t, got, "source: namespace defaults, configured: 1")
+	})
+
+	t.Run("prints container min and recording metrics", func(t *testing.T) {
+		minCPU := mustQty(t, "50m")
+		policy := &attunev1alpha1.AttunePolicy{
+			Spec: attunev1alpha1.AttunePolicySpec{
+				MetricsSource: attunev1alpha1.MetricsSource{
+					CPURecordingMetric: "attune:container_cpu:rate5m",
+				},
+				ContainerPolicies: []attunev1alpha1.ContainerResourcePolicy{
+					{ContainerName: "sidecar", CPU: &attunev1alpha1.ResourceConfig{MinAllowed: &minCPU}},
+				},
+			},
+		}
+		item := unstructured.Unstructured{Object: map[string]interface{}{
+			"spec": map[string]interface{}{
+				"metricsSource": map[string]interface{}{
+					"cpuRecordingMetric": "attune:container_cpu:rate5m",
+				},
+			},
+		}}
+		applyBuiltInDefaults(policy)
+		got := capture(item, policy, selectedDefaults{})
+		assert.Contains(t, got, "      CPU min allowed: 50m (source: container, configured: 50m)")
+		assert.Contains(t, got, "      Memory min allowed: 4Mi (source: built-in, configured: <unset>)")
+		assert.Contains(t, got, "  CPU recording metric: attune:container_cpu:rate5m (source: policy, configured: attune:container_cpu:rate5m)")
+		assert.Contains(t, got, "  Memory recording metric: none (source: built-in default, configured: <unset>)")
+		assert.Equal(t, 0, strings.Count(got, "\n    Min allowed:"))
+		minAt := strings.Index(got, "CPU min allowed")
+		maxAt := strings.Index(got, "CPU max allowed")
+		require.GreaterOrEqual(t, minAt, 0)
+		require.Greater(t, maxAt, minAt)
+		assert.NotContains(t, got, "      CPU recording metric:")
+		assert.NotContains(t, got, "      Memory recording metric:")
+	})
+
+	t.Run("container min follows max allowed sources", func(t *testing.T) {
+		containerMin := mustQty(t, "50m")
+		starMin := mustQty(t, "80m")
+		policyMin := mustQty(t, "128Mi")
+		policy := &attunev1alpha1.AttunePolicy{
+			Spec: attunev1alpha1.AttunePolicySpec{
+				Memory: attunev1alpha1.ResourceConfig{MinAllowed: &policyMin},
+				ContainerPolicies: []attunev1alpha1.ContainerResourcePolicy{
+					{ContainerName: "sidecar", CPU: &attunev1alpha1.ResourceConfig{MinAllowed: &containerMin}},
+					{ContainerName: "app"},
+					{ContainerName: "*", CPU: &attunev1alpha1.ResourceConfig{MinAllowed: &starMin}},
+				},
+			},
+		}
+		item := unstructured.Unstructured{Object: map[string]interface{}{
+			"spec": map[string]interface{}{
+				"memory": map[string]interface{}{"minAllowed": "128Mi"},
+			},
+		}}
+		applyBuiltInDefaults(policy)
+		got := capture(item, policy, selectedDefaults{})
+		assert.Contains(t, got, "    sidecar:\n      CPU percentile:")
+		assert.Contains(t, got, "      CPU min allowed: 50m (source: container, configured: 50m)")
+		assert.Contains(t, got, "      CPU min allowed: 80m (source: wildcard, configured: 80m)")
+		assert.Contains(t, got, "      CPU min allowed: 80m (source: container, configured: 80m)")
+		assert.Contains(t, got, "      Memory min allowed: 128Mi (source: policy, configured: 128Mi)")
+		assert.Equal(t, 1, strings.Count(got, "\n    Min allowed:"))
+		assert.Contains(t, got, "    Min allowed: 128Mi (source: policy, configured: 128Mi)")
+
+		nsMin := mustQty(t, "2Gi")
+		clusterMin := mustQty(t, "512Mi")
+		namespace := &attunev1alpha1.AttuneDefaults{
+			Spec: attunev1alpha1.AttuneDefaultsSpec{Memory: &attunev1alpha1.ResourceConfig{MinAllowed: &nsMin}},
+		}
+		cluster := &attunev1alpha1.AttuneDefaults{
+			Spec: attunev1alpha1.AttuneDefaultsSpec{Memory: &attunev1alpha1.ResourceConfig{MinAllowed: &clusterMin}},
+		}
+		combined := pkgdefaults.CombineDefaultsLayers(cluster, namespace)
+		layered := &attunev1alpha1.AttunePolicy{
+			Spec: attunev1alpha1.AttunePolicySpec{
+				ContainerPolicies: []attunev1alpha1.ContainerResourcePolicy{{ContainerName: "app"}},
+			},
+		}
+		mergeDefaultsIntoPolicy(layered, combined)
+		applyBuiltInDefaults(layered)
+		got = capture(emptyItem, layered, selectedDefaults{
+			defaults:  combined,
+			source:    sourceMergedDefaults,
+			namespace: namespace,
+			cluster:   cluster,
+		})
+		assert.Contains(t, got, "      Memory min allowed: 2Gi (source: namespace defaults, configured: 2Gi)")
+		assert.NotContains(t, got, "512Mi")
+
+		clusterOnly := &attunev1alpha1.AttunePolicy{
+			Spec: attunev1alpha1.AttunePolicySpec{
+				ContainerPolicies: []attunev1alpha1.ContainerResourcePolicy{{ContainerName: "app"}},
+			},
+		}
+		mergeDefaultsIntoPolicy(clusterOnly, cluster)
+		applyBuiltInDefaults(clusterOnly)
+		got = capture(emptyItem, clusterOnly, selectedDefaults{defaults: cluster, source: sourceCluster})
+		assert.Contains(t, got, "      Memory min allowed: 512Mi (source: cluster defaults, configured: 512Mi)")
+
+		plain := &attunev1alpha1.AttunePolicy{
+			Spec: attunev1alpha1.AttunePolicySpec{
+				ContainerPolicies: []attunev1alpha1.ContainerResourcePolicy{{ContainerName: "app"}},
+			},
+		}
+		mergeDefaultsIntoPolicy(plain, combined)
+		applyBuiltInDefaults(plain)
+		got = capture(emptyItem, plain, selectedDefaults{defaults: combined, source: sourceMergedDefaults})
+		assert.Contains(t, got, "      Memory min allowed: 2Gi (source: defaults, configured: 2Gi)")
+	})
+
+	t.Run("recording metric inheritance", func(t *testing.T) {
+		cpuDefaults := &attunev1alpha1.AttuneDefaults{
+			Spec: attunev1alpha1.AttuneDefaultsSpec{
+				MetricsSource: &attunev1alpha1.MetricsSource{CPURecordingMetric: "attune:cpu"},
+			},
+		}
+		cpuPolicy := &attunev1alpha1.AttunePolicy{
+			Spec: attunev1alpha1.AttunePolicySpec{
+				MetricsSource: attunev1alpha1.MetricsSource{CPURecordingMetric: "attune:cpu"},
+			},
+		}
+		applyBuiltInDefaults(cpuPolicy)
+		got := capture(emptyItem, cpuPolicy, selectedDefaults{defaults: cpuDefaults, source: sourceCluster})
+		assert.Contains(t, got, "  CPU recording metric: attune:cpu (source: cluster default, configured: <unset>)")
+		assert.Contains(t, got, "  Memory recording metric: none (source: built-in default, configured: <unset>)")
+
+		memDefaults := &attunev1alpha1.AttuneDefaults{
+			Spec: attunev1alpha1.AttuneDefaultsSpec{
+				MetricsSource: &attunev1alpha1.MetricsSource{MemoryRecordingMetric: "attune:mem"},
+			},
+		}
+		memPolicy := &attunev1alpha1.AttunePolicy{
+			Spec: attunev1alpha1.AttunePolicySpec{
+				MetricsSource: attunev1alpha1.MetricsSource{MemoryRecordingMetric: "attune:mem"},
+			},
+		}
+		applyBuiltInDefaults(memPolicy)
+		got = capture(emptyItem, memPolicy, selectedDefaults{defaults: memDefaults, source: sourceNamespace})
+		assert.Contains(t, got, "  Memory recording metric: attune:mem (source: namespace default, configured: <unset>)")
+
+		emptyPolicy := &attunev1alpha1.AttunePolicy{}
+		applyBuiltInDefaults(emptyPolicy)
+		got = capture(emptyItem, emptyPolicy, selectedDefaults{})
+		assert.Contains(t, got, "  CPU recording metric: none (source: built-in default, configured: <unset>)")
+		assert.Contains(t, got, "  Memory recording metric: none (source: built-in default, configured: <unset>)")
 	})
 }

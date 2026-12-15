@@ -37,6 +37,7 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 
 	attunev1alpha1 "github.com/attune-io/attune/api/v1alpha1"
+	"github.com/attune-io/attune/internal/resize"
 	"github.com/attune-io/attune/internal/throttle"
 )
 
@@ -608,6 +609,148 @@ func TestRevertPod(t *testing.T) {
 	assert.True(t, foundResize, "UpdateResize should have been called")
 }
 
+func TestRevertPod_RestoresPodLevelEnvelope(t *testing.T) {
+	pod := envelopeRevertPod(t, "100m")
+	updated := revertResizePod(t, pod)
+	app := updated.Spec.Containers[0].Resources.Requests
+	side := updated.Spec.Containers[1].Resources.Requests
+	assert.True(t, app[corev1.ResourceCPU].Equal(resource.MustParse("200m")))
+	assert.True(t, app[corev1.ResourceMemory].Equal(resource.MustParse("256Mi")))
+	assert.True(t, side[corev1.ResourceCPU].Equal(resource.MustParse("100m")))
+	assert.True(t, side[corev1.ResourceMemory].Equal(resource.MustParse("128Mi")))
+	env := updated.Spec.Resources
+	require.NotNil(t, env)
+	assert.True(t, env.Requests[corev1.ResourceCPU].Equal(resource.MustParse("500m")), "snapshot, not the 300m sum or the raised 900m")
+	assert.True(t, env.Requests[corev1.ResourceMemory].Equal(resource.MustParse("512Mi")))
+	assert.True(t, env.Limits[corev1.ResourceCPU].Equal(resource.MustParse("1")))
+	assert.True(t, env.Limits[corev1.ResourceMemory].Equal(resource.MustParse("1Gi")))
+	assert.True(t, env.Requests[corev1.ResourceEphemeralStorage].Equal(resource.MustParse("1Gi")))
+	assert.False(t, env.Requests[corev1.ResourceCPU].Equal(resource.MustParse("900m")))
+	assert.False(t, env.Requests[corev1.ResourceMemory].Equal(resource.MustParse("2Gi")))
+}
+
+func TestRevertPod_LeavesEnvelopeWhenSiblingExceedsSnapshot(t *testing.T) {
+	pod := envelopeRevertPod(t, "800m")
+	updated := revertResizePod(t, pod)
+	assert.True(t, updated.Spec.Containers[0].Resources.Requests[corev1.ResourceCPU].Equal(resource.MustParse("200m")))
+	assert.True(t, updated.Spec.Resources.Requests[corev1.ResourceCPU].Equal(resource.MustParse("900m")))
+	assert.False(t, updated.Spec.Resources.Requests[corev1.ResourceCPU].Equal(resource.MustParse("1000m")))
+}
+
+func TestRevertPod_MissingPodLevelEnvelopeLeavesRaised(t *testing.T) {
+	pod := envelopeRevertPod(t, "100m")
+	delete(pod.Annotations, resize.AnnotationOriginalPodResources)
+	updated := revertResizePod(t, pod)
+	assert.True(t, updated.Spec.Containers[0].Resources.Requests[corev1.ResourceCPU].Equal(resource.MustParse("200m")))
+	assert.True(t, updated.Spec.Resources.Requests[corev1.ResourceCPU].Equal(resource.MustParse("900m")))
+}
+
+func TestRevertPod_MalformedPodLevelEnvelopeLeavesRaised(t *testing.T) {
+	pod := envelopeRevertPod(t, "100m")
+	pod.Annotations[resize.AnnotationOriginalPodCPURequest] = "not-a-quantity"
+	updated := revertResizePod(t, pod)
+	assert.True(t, updated.Spec.Containers[0].Resources.Requests[corev1.ResourceCPU].Equal(resource.MustParse("200m")))
+	assert.True(t, updated.Spec.Resources.Requests[corev1.ResourceCPU].Equal(resource.MustParse("900m")))
+}
+
+func TestRevertPod_EnvelopeInvalidRetriesContainerOnly(t *testing.T) {
+	pod := envelopeRevertPod(t, "100m")
+	clientset := fake.NewSimpleClientset(pod)
+	calls := 0
+	clientset.PrependReactor("update", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.GetSubresource() != "resize" {
+			return false, nil, nil
+		}
+		calls++
+		if calls == 1 {
+			return true, nil, apierrors.NewInvalid(schema.GroupKind{Kind: "Pod"}, pod.Name, nil)
+		}
+		return false, nil, nil
+	})
+	monitor := NewMonitor(clientset, testr.New(t))
+	require.NoError(t, monitor.RevertPod(context.Background(), envelopeRevertRecord()))
+
+	var resizes []runtime.Object
+	for _, action := range clientset.Actions() {
+		if action.GetVerb() == "update" && action.GetSubresource() == "resize" {
+			resizes = append(resizes, action.(k8stesting.UpdateAction).GetObject())
+		}
+	}
+	require.Len(t, resizes, 2)
+	second := resizes[1].(*corev1.Pod)
+	assert.True(t, second.Spec.Containers[0].Resources.Requests[corev1.ResourceCPU].Equal(resource.MustParse("200m")))
+	assert.True(t, second.Spec.Resources.Requests[corev1.ResourceCPU].Equal(resource.MustParse("900m")))
+}
+
+func envelopeRevertRecord() ResizeRecord {
+	return ResizeRecord{
+		PodName:   "test-pod",
+		Namespace: "default",
+		Container: "app",
+		OriginalResources: corev1.ResourceRequirements{
+			Requests: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("200m"),
+				corev1.ResourceMemory: resource.MustParse("256Mi"),
+			},
+		},
+		ResizedAt: time.Now().Add(-time.Minute),
+	}
+}
+
+func envelopeRevertPod(t *testing.T, sidecarCPU string) *corev1.Pod {
+	t.Helper()
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-pod",
+			Namespace: "default",
+			Annotations: map[string]string{
+				resize.AnnotationOriginalPodResources:     "true",
+				resize.AnnotationOriginalPodCPURequest:    "500m",
+				resize.AnnotationOriginalPodMemoryRequest: "512Mi",
+				resize.AnnotationOriginalPodCPULimit:      "1",
+				resize.AnnotationOriginalPodMemoryLimit:   "1Gi",
+			},
+		},
+		Spec: corev1.PodSpec{
+			Resources: &corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{
+					corev1.ResourceCPU:              resource.MustParse("900m"),
+					corev1.ResourceMemory:           resource.MustParse("2Gi"),
+					corev1.ResourceEphemeralStorage: resource.MustParse("1Gi"),
+				},
+				Limits: corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("2"),
+					corev1.ResourceMemory: resource.MustParse("3Gi"),
+				},
+			},
+			Containers: []corev1.Container{
+				{Name: "app", Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("800m"),
+					corev1.ResourceMemory: resource.MustParse("1Gi"),
+				}}},
+				{Name: "sidecar", Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse(sidecarCPU),
+					corev1.ResourceMemory: resource.MustParse("128Mi"),
+				}}},
+			},
+		},
+	}
+}
+
+func revertResizePod(t *testing.T, pod *corev1.Pod) *corev1.Pod {
+	t.Helper()
+	clientset := fake.NewSimpleClientset(pod)
+	monitor := NewMonitor(clientset, testr.New(t))
+	require.NoError(t, monitor.RevertPod(context.Background(), envelopeRevertRecord()))
+	for _, action := range clientset.Actions() {
+		if action.GetVerb() == "update" && action.GetSubresource() == "resize" {
+			return action.(k8stesting.UpdateAction).GetObject().(*corev1.Pod)
+		}
+	}
+	t.Fatal("UpdateResize should have been called")
+	return nil
+}
+
 func TestRevertPod_PreservesExtendedRequests(t *testing.T) {
 	gpu := corev1.ResourceName("nvidia.com/gpu")
 	huge := corev1.ResourceName("hugepages-2Mi")
@@ -1130,6 +1273,83 @@ func TestCheckPod_ContainerNotMatched(t *testing.T) {
 	verdict, err := monitor.CheckPod(context.Background(), record, time.Now())
 	require.NoError(t, err)
 	assert.True(t, verdict.Safe, "pod with unmatched container should be considered safe")
+}
+
+func TestCheckNonCritical_NotReadyBeforeResizeStays(t *testing.T) {
+	resizedAt := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	now := resizedAt.Add(10 * time.Minute)
+	before := metav1.NewTime(resizedAt.Add(-time.Hour))
+	after := metav1.NewTime(resizedAt.Add(time.Second))
+	equal := metav1.NewTime(resizedAt)
+	record := ResizeRecord{
+		PodName:   "web",
+		Namespace: "default",
+		Container: "app",
+		ResizedAt: resizedAt,
+	}
+	tests := []struct {
+		name       string
+		conditions []corev1.PodCondition
+		wantSafe   bool
+		wantReason string
+	}{
+		{
+			name:       "false before resize stays",
+			conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse, LastTransitionTime: before}},
+			wantSafe:   true,
+		},
+		{
+			name:       "false after resize reverts",
+			conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse, LastTransitionTime: after}},
+			wantSafe:   false,
+			wantReason: "notready",
+		},
+		{
+			name:       "equal to ResizedAt reverts",
+			conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse, LastTransitionTime: equal}},
+			wantSafe:   false,
+			wantReason: "notready",
+		},
+		{
+			name:       "zero transition reverts",
+			conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}},
+			wantSafe:   false,
+			wantReason: "notready",
+		},
+		{
+			name:       "true with old transition stays",
+			conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue, LastTransitionTime: before}},
+			wantSafe:   true,
+		},
+		{
+			name:       "unknown before resize stays",
+			conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionUnknown, LastTransitionTime: before}},
+			wantSafe:   true,
+		},
+		{
+			name:       "unknown after resize reverts",
+			conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionUnknown, LastTransitionTime: after}},
+			wantSafe:   false,
+			wantReason: "notready",
+		},
+		{
+			name:     "missing PodReady stays",
+			wantSafe: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			monitor := NewMonitor(fake.NewSimpleClientset(), testr.New(t))
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default"},
+				Status:     corev1.PodStatus{Conditions: tt.conditions},
+			}
+			got, err := monitor.CheckNonCritical(context.Background(), pod, record, now)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantSafe, got.Safe)
+			assert.Equal(t, tt.wantReason, got.Reason)
+		})
+	}
 }
 
 func TestCheckPod_NoPodReadyCondition(t *testing.T) {

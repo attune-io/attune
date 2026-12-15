@@ -17,6 +17,8 @@ limitations under the License.
 package resize
 
 import (
+	"fmt"
+
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	resourcehelper "k8s.io/component-helpers/resource"
@@ -25,6 +27,23 @@ import (
 // ReasonEnvelopeConstraint is the resize history reason when a container
 // increase is skipped because of pod-level spec.resources.
 const ReasonEnvelopeConstraint = "envelope_constraint"
+
+// Pod-level envelope snapshot. These keys are not prefixes of the
+// per-container original-request annotations or the HPA baselines.
+const (
+	AnnotationOriginalPodResources     = "attune.io/original-pod-resources"
+	AnnotationOriginalPodCPURequest    = "attune.io/original-pod-cpu-request"
+	AnnotationOriginalPodMemoryRequest = "attune.io/original-pod-memory-request"
+	AnnotationOriginalPodCPULimit      = "attune.io/original-pod-cpu-limit"
+	AnnotationOriginalPodMemoryLimit   = "attune.io/original-pod-memory-limit"
+)
+
+const (
+	EnvelopeRestoreRestored  = "restored"
+	EnvelopeRestoreMissing   = "missing"
+	EnvelopeRestoreMalformed = "malformed"
+	EnvelopeRestoreExceeds   = "exceeds"
+)
 
 // EnvelopeSkipMessage is the ResizeSkipped event detail for an envelope skip.
 const EnvelopeSkipMessage = "pod-level resource envelope would be exceeded"
@@ -349,4 +368,101 @@ func envelopeIsGuaranteed(env *corev1.ResourceRequirements) bool {
 		return false
 	}
 	return cpuReq.Equal(cpuLim) && memReq.Equal(memLim)
+}
+
+// PodEnvelopePatch returns annotation keys to set and keys to JSON-null
+// for the pre-raise spec.resources. An empty result means do not touch
+// the envelope keys. pre is the pre-resize pod. liveAnn is the annotation
+// map from the live Get, before this persist writes resized-at.
+func PodEnvelopePatch(pre *corev1.Pod, liveAnn map[string]string, inPlace, observationOpen bool) (map[string]string, []string) {
+	if !inPlace || pre == nil || pre.Spec.Resources == nil {
+		return nil, nil
+	}
+	marker := ""
+	if liveAnn != nil {
+		marker = liveAnn[AnnotationOriginalPodResources]
+	}
+	if marker != "" && observationOpen {
+		return nil, nil
+	}
+	sets := map[string]string{AnnotationOriginalPodResources: "true"}
+	var clears []string
+	note := func(key string, list corev1.ResourceList, name corev1.ResourceName) {
+		q, ok := envelopeQuantity(list, name)
+		if !ok {
+			if liveAnn != nil && liveAnn[key] != "" {
+				clears = append(clears, key)
+			}
+			return
+		}
+		sets[key] = q.String()
+	}
+	env := pre.Spec.Resources
+	note(AnnotationOriginalPodCPURequest, env.Requests, corev1.ResourceCPU)
+	note(AnnotationOriginalPodMemoryRequest, env.Requests, corev1.ResourceMemory)
+	note(AnnotationOriginalPodCPULimit, env.Limits, corev1.ResourceCPU)
+	note(AnnotationOriginalPodMemoryLimit, env.Limits, corev1.ResourceMemory)
+	return sets, clears
+}
+
+// RestoredPodEnvelope returns the spec.resources to assign on revert, or
+// nil when the live envelope must stay. pod container specs are the
+// post-revert targets. The function does not mutate pod. err is set only
+// when a snapshot quantity does not parse.
+func RestoredPodEnvelope(pod *corev1.Pod) (*corev1.ResourceRequirements, string, error) {
+	if pod == nil || pod.Annotations[AnnotationOriginalPodResources] == "" {
+		return nil, EnvelopeRestoreMissing, nil
+	}
+	parsed := map[string]resource.Quantity{}
+	for _, key := range []string{
+		AnnotationOriginalPodCPURequest,
+		AnnotationOriginalPodMemoryRequest,
+		AnnotationOriginalPodCPULimit,
+		AnnotationOriginalPodMemoryLimit,
+	} {
+		raw := pod.Annotations[key]
+		if raw == "" {
+			continue
+		}
+		q, err := resource.ParseQuantity(raw)
+		if err != nil {
+			return nil, EnvelopeRestoreMalformed, fmt.Errorf("parsing %s: %w", key, err)
+		}
+		parsed[key] = q
+	}
+
+	var candidate *corev1.ResourceRequirements
+	if pod.Spec.Resources != nil {
+		candidate = pod.Spec.Resources.DeepCopy()
+	} else {
+		candidate = &corev1.ResourceRequirements{}
+	}
+	overlay := func(list corev1.ResourceList, key string, res corev1.ResourceName) corev1.ResourceList {
+		q, ok := parsed[key]
+		if !ok {
+			if list != nil {
+				delete(list, res)
+			}
+			return list
+		}
+		if list == nil {
+			list = corev1.ResourceList{}
+		}
+		list[res] = q
+		return list
+	}
+	candidate.Requests = overlay(candidate.Requests, AnnotationOriginalPodCPURequest, corev1.ResourceCPU)
+	candidate.Requests = overlay(candidate.Requests, AnnotationOriginalPodMemoryRequest, corev1.ResourceMemory)
+	candidate.Limits = overlay(candidate.Limits, AnnotationOriginalPodCPULimit, corev1.ResourceCPU)
+	candidate.Limits = overlay(candidate.Limits, AnnotationOriginalPodMemoryLimit, corev1.ResourceMemory)
+	if len(candidate.Requests) == 0 {
+		candidate.Requests = nil
+	}
+	if len(candidate.Limits) == 0 {
+		candidate.Limits = nil
+	}
+	if containersExceedEnvelope(pod, candidate) {
+		return nil, EnvelopeRestoreExceeds, nil
+	}
+	return candidate, EnvelopeRestoreRestored, nil
 }

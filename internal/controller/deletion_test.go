@@ -38,6 +38,7 @@ import (
 
 	attunev1alpha1 "github.com/attune-io/attune/api/v1alpha1"
 	"github.com/attune-io/attune/internal/operatormetrics"
+	"github.com/attune-io/attune/internal/resize"
 )
 
 func TestHandleDeletion_CleansAnnotationsAndGauges(t *testing.T) {
@@ -64,14 +65,19 @@ func TestHandleDeletion_CleansAnnotationsAndGauges(t *testing.T) {
 			Namespace: "default",
 			Labels:    map[string]string{labelTracked: "true"},
 			Annotations: map[string]string{
-				annotationPolicy:                        "my-policy",
-				annotationResizedAt:                     "2025-01-01T00:00:00Z",
-				annotationResizedWorkload:               "app",
-				annotationResizedContainers:             "main",
-				annotationOriginalCPUPrefix + "main":    "100m",
-				annotationOriginalMemoryPrefix + "main": "128Mi",
-				annotationStartupBoostAt:                "2025-01-01T00:00:00Z",
-				annotationStartupBoostContainers:        "main",
+				annotationPolicy:                          "my-policy",
+				annotationResizedAt:                       "2025-01-01T00:00:00Z",
+				annotationResizedWorkload:                 "app",
+				annotationResizedContainers:               "main",
+				annotationOriginalCPUPrefix + "main":      "100m",
+				annotationOriginalMemoryPrefix + "main":   "128Mi",
+				resize.AnnotationOriginalPodResources:     "true",
+				resize.AnnotationOriginalPodCPURequest:    "500m",
+				resize.AnnotationOriginalPodMemoryRequest: "512Mi",
+				resize.AnnotationOriginalPodCPULimit:      "1",
+				resize.AnnotationOriginalPodMemoryLimit:   "1Gi",
+				annotationStartupBoostAt:                  "2025-01-01T00:00:00Z",
+				annotationStartupBoostContainers:          "main",
 			},
 		},
 		Spec: corev1.PodSpec{
@@ -114,6 +120,11 @@ func TestHandleDeletion_CleansAnnotationsAndGauges(t *testing.T) {
 	assert.Empty(t, pod.Annotations[annotationStartupBoostContainers], "annotationStartupBoostContainers should be removed")
 	assert.Empty(t, pod.Annotations[annotationOriginalCPUPrefix+"main"], "original CPU annotation should be removed")
 	assert.Empty(t, pod.Annotations[annotationOriginalMemoryPrefix+"main"], "original memory annotation should be removed")
+	assert.Empty(t, pod.Annotations[resize.AnnotationOriginalPodResources], "pod envelope marker should be removed")
+	assert.Empty(t, pod.Annotations[resize.AnnotationOriginalPodCPURequest], "pod envelope CPU request should be removed")
+	assert.Empty(t, pod.Annotations[resize.AnnotationOriginalPodMemoryRequest], "pod envelope memory request should be removed")
+	assert.Empty(t, pod.Annotations[resize.AnnotationOriginalPodCPULimit], "pod envelope CPU limit should be removed")
+	assert.Empty(t, pod.Annotations[resize.AnnotationOriginalPodMemoryLimit], "pod envelope memory limit should be removed")
 	assert.Empty(t, pod.Labels[labelTracked], "labelTracked should be removed")
 
 	// Gauges should be cleaned.

@@ -291,6 +291,8 @@ These fields are set on the `AttuneDefaults` cluster-scoped CRD, either
 directly or via the Helm `defaults.*` values above. They apply to all
 `AttunePolicy` resources.
 
+A `metricsSource.rateWindow` longer than the effective history window is clamped to that window, including history inherited from AttuneDefaults or AttuneNamespaceDefaults, and that clamp emits a ConfigClamped warning.
+
 ### Resource configuration
 
 `cpu` and `memory` on `AttunePolicy`, `AttuneDefaults`, and
@@ -508,6 +510,8 @@ operator queries. The wizard inherit option uses that omit shape.
 | `metricsSource.prometheus.sigv4.region` | string | (required when `sigv4` is set) | AWS region of the Amazon Managed Prometheus workspace, for example `us-east-1`. There is no default. Attune signs queries with SigV4 service `aps`. Omitted `sigv4` does not sign. Do not combine with `bearerTokenSecret`, an `Authorization` header, or an `X-Amz-*` header. |
 | `metricsSource.prometheus.sigv4.roleArn` | string | (optional) | IAM role ARN to assume. Empty uses the operator identity. On `AttunePolicy` and `AttuneNamespaceDefaults` a set role must match `--sigv4-allowed-role-arns`, and an empty role requires the workspace host in `--sigv4-allowed-workspace-hosts`. Cluster `AttuneDefaults` is not filtered. A namespaced assume sends `ExternalId` `attune:<namespace>`. The role needs `aps:QueryMetrics`. |
 | `metricsSource.prometheus.tls.insecureSkipVerify` | bool | `false` | Skip TLS certificate verification. Use only for a self-signed development endpoint. Prefer the cluster CA when you have the bundle. |
+
+`metricsSource.cpuRecordingMetric` and `metricsSource.memoryRecordingMetric` are optional Prometheus metric names. Empty means `kubectl attune explain` prints `none` and the operator queries `rate(container_cpu_usage_seconds_total)` and `container_memory_working_set_bytes`. A set CPU name is not wrapped in `rate()`. Each name must be a Prometheus metric identifier, and the series must include `namespace`, `pod`, and `container` labels.
 
 ### Datadog
 
