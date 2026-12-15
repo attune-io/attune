@@ -294,6 +294,9 @@ python-test: ## Run helper script tests (fossa-filter, run-fuzz classifier, go-v
 	python3 scripts/test_nightly_failure_issue.py
 	bash scripts/test_verify_chainsaw_scripts.sh
 	bash scripts/test_ci_build_once.sh
+	bash scripts/test_crd_upgrade_ci_base.sh
+	bash scripts/test_artifact_hub_reindex.sh
+	bash scripts/test_verify_crd_upgrade_safety.sh
 	bash scripts/test_demo_wait.sh
 	bash scripts/test_auto_approve_triggers.sh
 	python3 scripts/test_olm_image_digest.py
