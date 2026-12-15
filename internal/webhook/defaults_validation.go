@@ -365,6 +365,12 @@ func validateResourceConfigFields(prefix string, rc *attunev1alpha1.ResourceConf
 	if err := validateLimitMultiplier(prefix, rc); err != nil {
 		return err
 	}
+	// A multiplier with no RequestsAndLimits on this object becomes
+	// RequestsOnly after built-in defaults and the policy stays
+	// Ready=False. Reject it here instead of at reconcile.
+	if err := policyMultiplierRequiresMode(prefix, rc); err != nil {
+		return err
+	}
 	if err := validateOOMBump(prefix, rc); err != nil {
 		return err
 	}

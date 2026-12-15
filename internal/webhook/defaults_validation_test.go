@@ -46,7 +46,9 @@ func TestDefaultsValidator_LimitMultiplier(t *testing.T) {
 		},
 	}
 	_, err := v.ValidateCreate(context.Background(), withoutMode)
-	require.NoError(t, err, "AttuneDefaults may carry a multiplier without RequestsAndLimits")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "cpu.limitMultiplier")
+	assert.Contains(t, err.Error(), "RequestsAndLimits")
 
 	withBoth := withoutMode.DeepCopy()
 	withBoth.Spec.CPU.ControlledValues = &both
