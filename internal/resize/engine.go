@@ -253,6 +253,32 @@ func MergeResources(current, target corev1.ResourceRequirements) corev1.Resource
 	return merged
 }
 
+// RaiseInheritedLimitToRequest raises a live CPU or memory limit up to an
+// explicit request when the original spec had no limit for that resource.
+// MergeResources keeps an omitted limit and then clamps the request down
+// to it, so a revert of a requests-only pod would stay at the bad size.
+func RaiseInheritedLimitToRequest(live, original, target corev1.ResourceRequirements) corev1.ResourceRequirements {
+	out := *target.DeepCopy()
+	for _, res := range []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory} {
+		if _, had := original.Limits[res]; had {
+			continue
+		}
+		req, ok := out.Requests[res]
+		if !ok {
+			continue
+		}
+		lim, hasLim := live.Limits[res]
+		if !hasLim || req.Cmp(lim) <= 0 {
+			continue
+		}
+		if out.Limits == nil {
+			out.Limits = corev1.ResourceList{}
+		}
+		out.Limits[res] = req.DeepCopy()
+	}
+	return out
+}
+
 // findContainer searches both regular and init containers for the named container.
 // Returns the index and whether it was found in InitContainers.
 func findContainer(pod *corev1.Pod, name string) (idx int, isInit bool) {

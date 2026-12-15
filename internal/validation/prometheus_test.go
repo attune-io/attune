@@ -115,6 +115,14 @@ func TestPrometheusAddress_RejectsUserinfo(t *testing.T) {
 	assert.Contains(t, err.Error(), "must not include userinfo")
 }
 
+func TestPrometheusAddress_InvalidURLOmitsUserinfo(t *testing.T) {
+	err := PrometheusAddress("http://user:s3cret@bad host")
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid URL")
+	assert.NotContains(t, err.Error(), "s3cret")
+	assert.NotContains(t, err.Error(), "user:")
+}
+
 func TestPrometheusQueryParameters_AllowsBackendSpecificKeys(t *testing.T) {
 	err := PrometheusQueryParameters(map[string]string{
 		"dedup":            "true",

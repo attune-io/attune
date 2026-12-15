@@ -87,6 +87,15 @@ func TestGitOpsAPIURL_RejectsUserinfo(t *testing.T) {
 	assert.Error(t, GitOpsAPIURL("https://user@ghe.example.com"))
 }
 
+func TestGitOpsAPIURL_InvalidURLOmitsUserinfo(t *testing.T) {
+	t.Parallel()
+	err := GitOpsAPIURL("https://user:s3cret@bad host")
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid URL")
+	assert.NotContains(t, err.Error(), "s3cret")
+	assert.NotContains(t, err.Error(), "user:")
+}
+
 func TestGitOpsAPIURL_RejectsBadSchemeAndHost(t *testing.T) {
 	t.Parallel()
 	assert.Error(t, GitOpsAPIURL("ftp://ghe.example.com"))

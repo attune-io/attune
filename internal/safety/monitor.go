@@ -633,6 +633,9 @@ func (m *Monitor) RevertPod(ctx context.Context, record ResizeRecord) error {
 			Container:                  record.Container,
 			AllowInPlaceMemoryDecrease: m.AllowInPlaceMemoryDecrease,
 		})
+		if live, ok := containerResources(pod, record.Container); ok {
+			revertTarget = resize.RaiseInheritedLimitToRequest(live, record.OriginalResources, revertTarget)
+		}
 		if revertMeta.GuaranteedRequestRaised {
 			m.logger.Info("Memory request raised to match clamped limit for Guaranteed QoS revert",
 				"pod", record.PodName, "namespace", record.Namespace,
@@ -706,6 +709,23 @@ func (m *Monitor) RevertPod(ctx context.Context, record ResizeRecord) error {
 		}
 	}
 	return err
+}
+
+func containerResources(pod *corev1.Pod, name string) (corev1.ResourceRequirements, bool) {
+	if pod == nil {
+		return corev1.ResourceRequirements{}, false
+	}
+	for _, c := range pod.Spec.InitContainers {
+		if c.Name == name {
+			return c.Resources, true
+		}
+	}
+	for _, c := range pod.Spec.Containers {
+		if c.Name == name {
+			return c.Resources, true
+		}
+	}
+	return corev1.ResourceRequirements{}, false
 }
 
 // podGetter is the pod read used to confirm a revert.
