@@ -37,7 +37,9 @@ func GitOpsAPIURL(address string) error {
 func GitOpsAPIURLAllowingPrivate(address string, allowPrivate bool) error {
 	parsed, err := url.Parse(address)
 	if err != nil {
-		return fmt.Errorf("invalid URL: %w", err)
+		// url.Error includes the raw address. A password in a malformed
+		// URL would show up in the admission denial.
+		return fmt.Errorf("invalid URL")
 	}
 	if parsed.Scheme != "https" {
 		return fmt.Errorf("scheme must be https, got %q", parsed.Scheme)

@@ -44,7 +44,9 @@ var reservedPrometheusQueryParameters = map[string]struct{}{
 func PrometheusAddress(address string) error {
 	parsed, err := url.Parse(address)
 	if err != nil {
-		return fmt.Errorf("invalid URL: %w", err)
+		// url.Error includes the raw address. A password in a malformed
+		// URL would show up in the admission denial.
+		return fmt.Errorf("invalid URL")
 	}
 
 	if parsed.Scheme != "http" && parsed.Scheme != "https" {
