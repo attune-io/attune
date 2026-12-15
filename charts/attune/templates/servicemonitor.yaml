@@ -18,9 +18,7 @@ spec:
       path: /metrics
       {{- if .Values.metrics.secure }}
       scheme: https
-      authorization:
-        type: Bearer
-        credentialsFile: /var/run/secrets/kubernetes.io/serviceaccount/token
+      bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
       tlsConfig:
         insecureSkipVerify: true
       {{- else }}

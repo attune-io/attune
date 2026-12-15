@@ -520,8 +520,10 @@ metrics:
 ```
 
 The ServiceMonitor sets `scheme: https`, sends the Prometheus pod's
-token from `authorization.credentialsFile`, and sets
-`tlsConfig.insecureSkipVerify: true`. Verification is skipped because
+token from `bearerTokenFile`, and sets
+`tlsConfig.insecureSkipVerify: true`. `bearerTokenFile` is deprecated
+upstream. `authorization.credentials` cannot name that token file, and
+this chart does not create a token Secret. Verification is skipped because
 the default certificate is for `localhost` only. The chart creates
 `<release>-metrics-reader` and binds it to that ServiceAccount.
 
