@@ -1248,13 +1248,13 @@ func TestRetuneHPAAfterResize_ExternalAndAverageValueStay(t *testing.T) {
 	assert.Equal(t, "queue_length", updated.Spec.Metrics[1].External.Metric.Name)
 	assert.Equal(t, autoscalingv2.AverageValueMetricType, updated.Spec.Metrics[1].External.Target.Type)
 	require.NotNil(t, updated.Spec.Metrics[1].External.Target.AverageValue)
-	assert.Equal(t, externalValue.String(), updated.Spec.Metrics[1].External.Target.AverageValue.String())
+	assert.Equal(t, "5", updated.Spec.Metrics[1].External.Target.AverageValue.String())
 	assert.Nil(t, updated.Spec.Metrics[1].External.Target.AverageUtilization)
 	require.NotNil(t, updated.Spec.Metrics[2].Resource)
 	assert.Equal(t, corev1.ResourceCPU, updated.Spec.Metrics[2].Resource.Name)
 	assert.Equal(t, autoscalingv2.AverageValueMetricType, updated.Spec.Metrics[2].Resource.Target.Type)
 	require.NotNil(t, updated.Spec.Metrics[2].Resource.Target.AverageValue)
-	assert.Equal(t, average.String(), updated.Spec.Metrics[2].Resource.Target.AverageValue.String())
+	assert.Equal(t, "100m", updated.Spec.Metrics[2].Resource.Target.AverageValue.String())
 	assert.Nil(t, updated.Spec.Metrics[2].Resource.Target.AverageUtilization)
 }
 
