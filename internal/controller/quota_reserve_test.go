@@ -158,7 +158,7 @@ func TestTryReserveQuota_OneWinner(t *testing.T) {
 func TestTryReserveQuotaForPod_InitContainerDominatesCharge(t *testing.T) {
 	checks := &resizePreChecks{
 		quotas: []corev1.ResourceQuota{
-			quotaWith(corev1.ResourceRequestsCPU, corev1.ResourceRequestsCPU, "1", "1"),
+			quotaWith(corev1.ResourceRequestsCPU, corev1.ResourceRequestsCPU, "2", "1"),
 		},
 	}
 	pod := &corev1.Pod{
@@ -183,6 +183,12 @@ func TestTryReserveQuotaForPod_InitContainerDominatesCharge(t *testing.T) {
 	require.NoError(t, tryReserveQuotaForPod(checks, pod, "app", false, current, target))
 	got := checks.quotas[0].Status.Used[corev1.ResourceRequestsCPU]
 	assert.Equal(t, int64(1000), got.MilliValue(), "pod charge stays 1 CPU, so used is unchanged")
+
+	full := checks.quotas[0].Status.Used[corev1.ResourceRequestsCPU]
+	full.SetMilli(2000)
+	checks.quotas[0].Status.Used[corev1.ResourceRequestsCPU] = full
+	err := tryReserveQuotaForPod(checks, pod, "app", false, current, reqTarget("2", "0"))
+	require.EqualError(t, err, "CPU increase of 1000m would exceed ResourceQuota rq (headroom: 0m)")
 }
 
 func TestTryReserveQuotaForPod_TerminatingQuotaSkipsRunningPod(t *testing.T) {
@@ -213,19 +219,70 @@ func TestTryReserveQuotaForPod_TerminatingQuotaSkipsRunningPod(t *testing.T) {
 	assert.Contains(t, err.Error(), "jobs")
 }
 
-func TestQuotaAppliesToPod_NotInTerminating(t *testing.T) {
+func TestQuotaAppliesToPod_ExistsTerminatingAndNotTerminating(t *testing.T) {
 	deadline := int64(10)
 	job := &corev1.Pod{Spec: corev1.PodSpec{ActiveDeadlineSeconds: &deadline}}
 	deploy := &corev1.Pod{}
-	quota := corev1.ResourceQuota{Spec: corev1.ResourceQuotaSpec{
+	terminating := corev1.ResourceQuota{Spec: corev1.ResourceQuotaSpec{
 		ScopeSelector: &corev1.ScopeSelector{MatchExpressions: []corev1.ScopedResourceSelectorRequirement{{
 			ScopeName: corev1.ResourceQuotaScopeTerminating,
-			Operator:  corev1.ScopeSelectorOpNotIn,
-			Values:    []string{"true"},
+			Operator:  corev1.ScopeSelectorOpExists,
 		}}},
 	}}
-	assert.False(t, quotaAppliesToPod(quota, job), "a Job is Terminating, so NotIn true does not match")
-	assert.True(t, quotaAppliesToPod(quota, deploy))
+	notTerminating := corev1.ResourceQuota{Spec: corev1.ResourceQuotaSpec{
+		ScopeSelector: &corev1.ScopeSelector{MatchExpressions: []corev1.ScopedResourceSelectorRequirement{{
+			ScopeName: corev1.ResourceQuotaScopeNotTerminating,
+			Operator:  corev1.ScopeSelectorOpExists,
+		}}},
+	}}
+	assert.True(t, quotaAppliesToPod(terminating, job))
+	assert.False(t, quotaAppliesToPod(terminating, deploy))
+	assert.False(t, quotaAppliesToPod(notTerminating, job))
+	assert.True(t, quotaAppliesToPod(notTerminating, deploy))
+}
+
+func TestPodIsBestEffort_StatusAndPodResources(t *testing.T) {
+	mem := resource.MustParse("64Mi")
+	cases := []struct {
+		name string
+		pod  *corev1.Pod
+		want bool
+	}{
+		{
+			name: "status_burstable_empty_containers",
+			pod: &corev1.Pod{
+				Status: corev1.PodStatus{QOSClass: corev1.PodQOSBurstable},
+			},
+			want: false,
+		},
+		{
+			name: "status_best_effort_with_container_request",
+			pod: &corev1.Pod{
+				Spec: corev1.PodSpec{Containers: []corev1.Container{{
+					Name: "app",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")},
+					},
+				}}},
+				Status: corev1.PodStatus{QOSClass: corev1.PodQOSBestEffort},
+			},
+			want: true,
+		},
+		{
+			name: "unset_status_pod_resources",
+			pod: &corev1.Pod{
+				Spec: corev1.PodSpec{Resources: &corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceMemory: mem},
+				}},
+			},
+			want: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, podIsBestEffort(tc.pod))
+		})
+	}
 }
 
 func TestCheckQuotaForPod_BestEffortScopeUsesPlannedPod(t *testing.T) {
