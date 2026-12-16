@@ -524,6 +524,24 @@ func TestCheckCriticalStatuses_OOMKillClassification(t *testing.T) {
 			record:  ResizeRecord{Container: "app", ResizedAt: resizedAt, RestartCount: 1},
 			wantOOM: false,
 		},
+		{
+			name: "pre-resize current OOM does not adopt an undated previous OOM",
+			cs: corev1.ContainerStatus{
+				Name:         "app",
+				RestartCount: 1,
+				State: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{
+						Reason:     "OOMKilled",
+						FinishedAt: metav1.NewTime(resizedAt.Add(-time.Hour)),
+					},
+				},
+				LastTerminationState: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{Reason: "OOMKilled"},
+				},
+			},
+			record:  ResizeRecord{Container: "app", ResizedAt: resizedAt, RestartCount: 1},
+			wantOOM: false,
+		},
 	}
 
 	for _, tt := range tests {

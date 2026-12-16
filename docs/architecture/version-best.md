@@ -914,7 +914,7 @@ No Helm value is required. If we need an emergency off switch later, add a manag
 | Alpha preemption accidentally shipped | Low | Hooks stay false; no product code in this series |
 | 1.38 claimed without an image | Low | Explicit "add when k3s/kind ships" |
 
-Safety revert uses the same in-place memory-limit flag as live resize. On 1.33 the clamp stays. On 1.34 and newer a revert can restore a lower original limit. Envelope is not reverted in v1 (still a valid upper bound).
+Safety revert uses the same in-place memory-limit flag as live resize. On 1.33 the clamp stays. On 1.34 and newer a revert can restore a lower original limit. On that same `UpdateResize`, when `attune.io/original-pod-resources` is present and the snapshotted pod-level requests and limits still fit the reverted containers, `RevertPod` restores that envelope. A missing, unparsable, or too-small snapshot leaves the live envelope in place. The envelope is not replaced with the sum of container requests.
 
 ---
 
@@ -922,7 +922,7 @@ Safety revert uses the same in-place memory-limit flag as live resize. On 1.33 t
 
 1. **PR CI tracks newest stable k3s.** It is `v1.37.3-k3s1` with the 1.37 promotion. Move it again when 1.38 has a stable k3s image and nightly is green.
 2. **Should `ENVTEST_K8S_VERSION` track PR E2E (1.37) or stay on 1.35 until controller-runtime's envtest bits are confirmed?** Optional leftover; `1.35.0` is current. Check `setup-envtest use 1.37.0` when convenient.
-3. **Envelope shrink in a later PR?** Recommended after we have raise-to-cover + canary evidence. Not v1.
+3. **Envelope shrink when the recommendation is lower?** Safety revert already restores the pre-raise `attune.io/original-pod-resources` snapshot when the reverted containers fit. Shrinking the envelope because the recommendation itself is lower than that snapshot is still later work.
 4. **Do we dual-emit `ResizeDeferred` and `ResizeUnchanged` for one release?** Default no. One reason, changelog, move on.
 5. **Kind nightly beside k3s?** No. `rancher/k3s:v1.37.3-k3s1` is on Docker Hub. Kind stays the local `KIND_NODE_IMAGE` (`kindest/node:v1.37.0`).
 

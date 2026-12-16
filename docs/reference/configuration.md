@@ -370,7 +370,7 @@ that do not set them explicitly. Policy-level values always take precedence.
 | `includeExplanationsInStatus` | *bool | `true` | When false, strip recommendation explanation chains from status |
 | `maxTotalCpuIncrease` | quantity | (none) | Deprecated. Max aggregate CPU increase per cycle. Prefer `maxCpuIncreasePerMinute`. |
 | `maxTotalMemoryIncrease` | quantity | (none) | Deprecated. Max aggregate memory increase per cycle. Prefer `maxMemoryIncreasePerMinute`. |
-| `maxCpuIncreasePerMinute` | quantity | (none) | Max aggregate CPU increase per wall-clock minute (token bucket) |
+| `maxCpuIncreasePerMinute` | quantity | (none) | Max aggregate CPU increase per wall-clock minute (token bucket). An in-place startup boost spends this same bucket. |
 | `maxMemoryIncreasePerMinute` | quantity | (none) | Max aggregate memory increase per wall-clock minute (token bucket) |
 | `schedule` | object | (none) | Time windows, days of week, timezone. The window end minute is exclusive. Start and end must differ. An equal pair never opens and admission rejects it. Days of week with no windows allow every time on those days. Other days set `ScheduleBlocked`. Steady-state resize execution is gated. Startup boost apply and expiry ignore the window, and so does the CREATE webhook. The log `Outside resize window, skipping resize` is that steady-state skip and can print in the same cycle as a boost. Freeze still stops boosts. |
 | `export` | object | (none) | Metrics export configuration |
@@ -925,9 +925,11 @@ annotations. Unchanged skip does not rewrite wiped annotations
 ## Exponential Backoff
 
 When consecutive resizes of the **same workload** are reverted, that
-app's cooldown doubles per revert (capped at 16x). A successful resize
-on that app resets its multiplier. Other apps on the policy keep their
-own timer. `status.cooldown` reports the highest backoff among apps.
+app's cooldown doubles per revert (capped at 16x). CPU and memory rows
+from the same resize share a timestamp and count as one revert. A
+successful resize on that app resets its multiplier. Other apps on the
+policy keep their own timer. `status.cooldown` reports the highest
+backoff among apps.
 
 | Consecutive reverts | Effective cooldown |
 |---------------------|-------------------|

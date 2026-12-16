@@ -63,9 +63,12 @@ func TestSummarizeResizeBlockers_SimulatorDeferredAndInfeasible(t *testing.T) {
 	iPod, err = infeasCS.CoreV1().Pods("default").UpdateResize(context.Background(), "infeas-0", iPod, metav1.UpdateOptions{})
 	require.NoError(t, err)
 
+	// Age is recorded only when the observe clock is after
+	// LastTransitionTime. The simulator stamps time.Now, and a second
+	// time.Now on a coarse clock can be equal, which drops the sample.
 	sum := summarizeResizeBlockers(map[string][]corev1.Pod{
 		"web": {*dPod, *iPod},
-	}, time.Now())
+	}, time.Now().Add(time.Second))
 	assert.Equal(t, 1, sum.DeferredCount)
 	assert.Equal(t, 1, sum.InfeasibleCount)
 	assert.Equal(t, []string{"deferred-0"}, sum.DeferredNames)

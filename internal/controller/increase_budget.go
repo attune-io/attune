@@ -19,6 +19,8 @@ package controller
 import (
 	"sync"
 	"time"
+
+	attunev1alpha1 "github.com/attune-io/attune/api/v1alpha1"
 )
 
 // increaseRateBucket is a wall-clock token bucket for resize increases.
@@ -126,6 +128,52 @@ func (b *increaseRateBucket) tryDraw(cpuMilli, memBytes int64, now time.Time) bo
 		b.mem -= memBytes
 	}
 	return true
+}
+
+// increaseTotals is the deprecated per-cycle cap. -1 means that resource
+// is unlimited.
+func increaseTotals(policy *attunev1alpha1.AttunePolicy) (cpuCap, memCap int64) {
+	cpuCap, memCap = -1, -1
+	if policy == nil || policy.Spec.UpdateStrategy == nil {
+		return cpuCap, memCap
+	}
+	if q := policy.Spec.UpdateStrategy.MaxTotalCPUIncrease; q != nil {
+		cpuCap = q.MilliValue()
+	}
+	if q := policy.Spec.UpdateStrategy.MaxTotalMemoryIncrease; q != nil {
+		memCap = q.Value()
+	}
+	return cpuCap, memCap
+}
+
+// sharedIncreaseRateBucket returns the policy's per-minute bucket.
+// Nil means neither rate is set. A rate change replaces the stored bucket.
+func (r *AttunePolicyReconciler) sharedIncreaseRateBucket(policy *attunev1alpha1.AttunePolicy) *increaseRateBucket {
+	if policy == nil || policy.Spec.UpdateStrategy == nil {
+		return nil
+	}
+	cpuRate, memRate := int64(-1), int64(-1)
+	if q := policy.Spec.UpdateStrategy.MaxCPUIncreasePerMinute; q != nil {
+		cpuRate = q.MilliValue()
+	}
+	if q := policy.Spec.UpdateStrategy.MaxMemoryIncreasePerMinute; q != nil {
+		memRate = q.Value()
+	}
+	if cpuRate < 0 && memRate < 0 {
+		return nil
+	}
+	key := policy.Namespace + "/" + policy.Name
+	created := newIncreaseRateBucket(cpuRate, memRate, r.now())
+	if v, ok := r.increaseRates.Load(key); ok {
+		existing := v.(*increaseRateBucket)
+		if existing.cpuRate == cpuRate && existing.memRate == memRate {
+			return existing
+		}
+		r.increaseRates.Store(key, created)
+		return created
+	}
+	actual, _ := r.increaseRates.LoadOrStore(key, created)
+	return actual.(*increaseRateBucket)
 }
 
 func (b *increaseRateBucket) refund(cpuMilli, memBytes int64) {

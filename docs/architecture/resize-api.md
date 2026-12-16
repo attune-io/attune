@@ -278,9 +278,10 @@ stateDiagram-v2
   handles the new pod.
 
 - **Last replica protection.** The operator never evicts the last live
-  Running replica of a workload, even if the PDB would allow it. The
-  count comes from a live Clientset list (`status.phase=Running` and no
-  deletion timestamp). `spec.replicas` and NotReady pods do not count.
+  Ready replica of a workload, even if the PDB would allow it. The
+  count comes from a live Clientset list (`status.phase=Running`, Ready
+  condition True, and no deletion timestamp). `spec.replicas`, Pending
+  pods, and NotReady pods do not count.
 
 - **Eviction fallback restarts the pod from the current template.** When a pod
   is evicted, the workload controller (Deployment, StatefulSet) creates a

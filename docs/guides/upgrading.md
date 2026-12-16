@@ -1766,12 +1766,13 @@ authoritative should use the live pod instead. Persist applies the same
 floor when writing the template, so a lagged `rec.Current` cannot persist
 a limit below recent usage.
 
-### Last-replica eviction uses a live Running count
+### Last-replica eviction uses a live Ready count
 
-Eviction fallback lists pods through the typed Clientset and counts only
-`status.phase=Running` with no deletion timestamp. `spec.replicas` and
-NotReady or Pending pods do not count. The list is paginated and stops
-once two Running pods are visible. Concurrent resizes on the same
+Eviction fallback lists pods through the typed Clientset and counts pods
+with `status.phase=Running`, Ready condition True, and no deletion
+timestamp. `spec.replicas`, Pending pods, and Running pods that are
+NotReady do not count. The list is paginated and stops once two Ready
+pods are visible. Concurrent resizes on the same
 workload serialize that list-plus-evict so two replicas cannot both be
 evicted in one pass. History reasons are `eviction_last_replica`,
 `eviction_denied`, `eviction_list_failed`, and `eviction_no_selector`.

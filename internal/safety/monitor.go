@@ -325,28 +325,27 @@ const oomFinishedSkew = 2 * time.Second
 
 // postResizeOOMKilled reports whether container status records an OOMKill
 // that should be attributed to this resize. LastTermination and current
-// State are both checked. Zero FinishedAt only counts with a post-resize
-// signal (restart increased, or the container is currently Terminated).
+// State are both checked. A missing FinishedAt counts when the restart
+// count increased, or when that missing time is on the current termination.
+// An undated previous termination does not borrow a current OOM whose
+// FinishedAt is already before the resize.
 func postResizeOOMKilled(cs corev1.ContainerStatus, record ResizeRecord) bool {
-	return oomTermAfterResize(cs.State.Terminated, cs, record) ||
-		oomTermAfterResize(cs.LastTerminationState.Terminated, cs, record)
+	return oomTermAfterResize(cs.State.Terminated, cs, record, true) ||
+		oomTermAfterResize(cs.LastTerminationState.Terminated, cs, record, false)
 }
 
-func oomTermAfterResize(term *corev1.ContainerStateTerminated, cs corev1.ContainerStatus, record ResizeRecord) bool {
+func oomTermAfterResize(term *corev1.ContainerStateTerminated, cs corev1.ContainerStatus, record ResizeRecord, currentTerm bool) bool {
 	if term == nil || term.Reason != "OOMKilled" {
 		return false
 	}
 	finished := term.FinishedAt.Time
-	if !finished.Before(record.ResizedAt.Add(-oomFinishedSkew)) {
-		return true
-	}
 	if !finished.IsZero() {
-		return false
+		return !finished.Before(record.ResizedAt.Add(-oomFinishedSkew))
 	}
 	if cs.RestartCount > record.RestartCount {
 		return true
 	}
-	return cs.State.Terminated != nil && cs.State.Terminated.Reason == "OOMKilled"
+	return currentTerm
 }
 
 // CheckPod evaluates the current state of a pod that was previously resized

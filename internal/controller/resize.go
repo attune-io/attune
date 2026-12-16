@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -106,6 +107,82 @@ func selectPodsForResize(pods []corev1.Pod, mode attunev1alpha1.UpdateType, cana
 	default:
 		return nil
 	}
+}
+
+// selectCanaryPods keeps the recorded canary wave until promotion.
+// The API list order is not stable. A later reconcile must not swap in
+// a different pod and grow the wave past the percentage. Recorded pods
+// that are still in the list fill the wave first, including a pod whose
+// resize is still in progress and therefore not eligible. A new pod is
+// added only when a recorded name is absent. Names are sorted so the
+// first wave is the same if the list comes back in another order.
+func selectCanaryPods(pods []corev1.Pod, percentage int32, recorded []string) []corev1.Pod {
+	if len(pods) == 0 {
+		return nil
+	}
+	sorted := append([]corev1.Pod(nil), pods...)
+	sort.Slice(sorted, func(i, j int) bool {
+		return sorted[i].Name < sorted[j].Name
+	})
+	eligible := make([]corev1.Pod, 0, len(sorted))
+	for i := range sorted {
+		if resize.IsEligibleForResize(&sorted[i]) {
+			eligible = append(eligible, sorted[i])
+		}
+	}
+	count := 0
+	if len(eligible) > 0 {
+		count = int(percentage) * len(eligible) / 100
+		if count < 1 {
+			count = 1
+		}
+		if count > len(eligible) {
+			count = len(eligible)
+		}
+	}
+	if len(recorded) == 0 {
+		if count == 0 {
+			return nil
+		}
+		return append([]corev1.Pod(nil), eligible[:count]...)
+	}
+	want := make(map[string]struct{}, len(recorded))
+	for _, name := range recorded {
+		if name != "" {
+			want[name] = struct{}{}
+		}
+	}
+	pinned := make([]corev1.Pod, 0, count)
+	held := 0
+	for i := range sorted {
+		p := &sorted[i]
+		if _, ok := want[p.Name]; !ok {
+			continue
+		}
+		if resize.IsEligibleForResize(p) {
+			pinned = append(pinned, *p)
+			continue
+		}
+		held++
+	}
+	if len(pinned) > count {
+		pinned = pinned[:count]
+	}
+	open := count - len(pinned) - held
+	if open <= 0 {
+		return pinned
+	}
+	for _, p := range eligible {
+		if open == 0 {
+			break
+		}
+		if _, ok := want[p.Name]; ok {
+			continue
+		}
+		pinned = append(pinned, p)
+		open--
+	}
+	return pinned
 }
 
 // firstOneShotPodNeedingResize returns the first eligible pod whose live
@@ -533,30 +610,7 @@ func (r *AttunePolicyReconciler) executeResizes(
 		memCap = policy.Spec.UpdateStrategy.MaxTotalMemoryIncrease.Value()
 		memBudget = memCap
 	}
-	var rateBucket *increaseRateBucket
-	cpuRate, memRate := int64(-1), int64(-1)
-	if q := policy.Spec.UpdateStrategy.MaxCPUIncreasePerMinute; q != nil {
-		cpuRate = q.MilliValue()
-	}
-	if q := policy.Spec.UpdateStrategy.MaxMemoryIncreasePerMinute; q != nil {
-		memRate = q.Value()
-	}
-	if cpuRate >= 0 || memRate >= 0 {
-		key := policy.Namespace + "/" + policy.Name
-		created := newIncreaseRateBucket(cpuRate, memRate, r.now())
-		if v, ok := r.increaseRates.Load(key); ok {
-			existing := v.(*increaseRateBucket)
-			if existing.cpuRate == cpuRate && existing.memRate == memRate {
-				rateBucket = existing
-			} else {
-				r.increaseRates.Store(key, created)
-				rateBucket = created
-			}
-		} else {
-			actual, _ := r.increaseRates.LoadOrStore(key, created)
-			rateBucket = actual.(*increaseRateBucket)
-		}
-	}
+	rateBucket := r.sharedIncreaseRateBucket(policy)
 	reserveBudget := func(cpuIncrease, memIncrease int64) bool {
 		budgetMu.Lock()
 		defer budgetMu.Unlock()
@@ -728,11 +782,18 @@ func (r *AttunePolicyReconciler) executeResizes(
 			continue
 		}
 		var selectedPods []corev1.Pod
-		if wlMode == attunev1alpha1.UpdateTypeOneShot {
+		switch wlMode {
+		case attunev1alpha1.UpdateTypeOneShot:
 			// OneShot walks remaining replicas; selectPodsForResize OneShot
 			// is eligible[:1] and would pin the first replica forever (#682).
 			selectedPods = r.firstOneShotPodNeedingResizePinned(ctx, policy, eligiblePods, rec, checks, pinLiveCPU)
-		} else {
+		case attunev1alpha1.UpdateTypeCanary:
+			var recorded []string
+			if policy.Status.Canary != nil {
+				recorded = policy.Status.Canary.Pods
+			}
+			selectedPods = selectCanaryPods(eligiblePods, canaryPct, recorded)
+		default:
 			selectedPods = selectPodsForResize(eligiblePods, wlMode, canaryPct)
 		}
 		logger.V(1).Info("Pod selection for resize",
