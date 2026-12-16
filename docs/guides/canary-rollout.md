@@ -41,8 +41,9 @@ spec:
 
 1. **Recommendations computed**: the estimator chain produces per-container
    targets based on Prometheus data.
-2. **Canary selection**: the operator picks `ceil(percentage * eligible / 100)`
-   pods. Only running pods without an active resize or pending deletion qualify.
+2. **Canary selection**: the operator picks `(percentage * eligible) / 100`
+   pods, as a whole number, and at least one when any pod is eligible.
+   Only running pods without an active resize or pending deletion qualify.
    Pods already listed in `status.canary.pods` stay in that wave, including
    while a resize is still in progress. A new pod is added only when a
    listed pod is gone and the wave is still short.
