@@ -939,7 +939,8 @@ func (r *AttunePolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	// Use a retry loop for the status update to handle resource version conflicts
 	// caused by concurrent metadata updates (e.g., cooldown annotations).
 	// cooldownActive is the pre-write value. The retry recomputes Resizing
-	// after it merges fetched history, because Resized may move off zero.
+	// and Degraded after it merges fetched history. Resized may move off
+	// zero, and the merged tail may change the revert window.
 	if statusErr := r.updateStatusWithRetry(ctx, &policy, req.NamespacedName, cycleResizeHistory, allCooling && newResizedCount == 0, startTime); statusErr != nil {
 		operatormetrics.ReconcileErrorsTotal.WithLabelValues("status_update").Inc()
 		return ctrl.Result{}, fmt.Errorf("updating status: %w", statusErr)

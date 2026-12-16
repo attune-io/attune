@@ -1230,6 +1230,132 @@ func TestUpdateStatusWithRetry_TrimmedHistoryDoesNotReturnAtTail(t *testing.T) {
 	assert.Equal(t, 0, consecutiveRevertsForWorkload(final.Status.ResizeHistory, "api"))
 }
 
+func TestUpdateStatusWithRetry_MergedHistoryRecomputesDegraded(t *testing.T) {
+	row := func(i int, result attunev1alpha1.ResizeResult) attunev1alpha1.ResizeHistoryEntry {
+		base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+		return attunev1alpha1.ResizeHistoryEntry{
+			Timestamp: metav1.NewTime(base.Add(time.Duration(i) * time.Minute)),
+			Workload:  "api",
+			Container: "main",
+			Resource:  "cpu",
+			From:      fmt.Sprintf("%dm", i),
+			To:        fmt.Sprintf("%dm", i+10),
+			Method:    "InPlace",
+			Result:    result,
+		}
+	}
+	degraded := func(t *testing.T, policy *attunev1alpha1.AttunePolicy) *metav1.Condition {
+		t.Helper()
+		return meta.FindStatusCondition(policy.Status.Conditions, attunev1alpha1.ConditionDegraded)
+	}
+
+	t.Run("fetched reverts in the last five set HighRevertRate", func(t *testing.T) {
+		policy := newTestPolicy("test-policy", "default")
+		reconciler, fakeClient := newReconcilerForReconcile(&mockCollector{}, policy)
+		ctx := context.Background()
+		key := types.NamespacedName{Name: "test-policy", Namespace: "default"}
+
+		snapshot := []attunev1alpha1.ResizeHistoryEntry{
+			row(1, attunev1alpha1.ResizeResultSuccess),
+			row(2, attunev1alpha1.ResizeResultSuccess),
+		}
+		stored := append(append([]attunev1alpha1.ResizeHistoryEntry{}, snapshot...),
+			row(3, attunev1alpha1.ResizeResultReverted),
+			row(4, attunev1alpha1.ResizeResultReverted),
+			row(5, attunev1alpha1.ResizeResultReverted),
+		)
+
+		var concurrent attunev1alpha1.AttunePolicy
+		require.NoError(t, fakeClient.Get(ctx, key, &concurrent))
+		concurrent.Status.ResizeHistory = stored
+		require.NoError(t, fakeClient.Status().Update(ctx, &concurrent))
+
+		var p attunev1alpha1.AttunePolicy
+		require.NoError(t, fakeClient.Get(ctx, key, &p))
+		require.NoError(t, fakeClient.Get(ctx, key, &concurrent))
+		staleRV := p.ResourceVersion
+		if concurrent.Annotations == nil {
+			concurrent.Annotations = map[string]string{}
+		}
+		concurrent.Annotations["bump"] = "1"
+		require.NoError(t, fakeClient.Update(ctx, &concurrent))
+		require.NoError(t, fakeClient.Get(ctx, key, &p))
+		p.ResourceVersion = staleRV
+		p.Status.ResizeHistory = snapshot
+		p.Status.Conditions = nil
+
+		require.NoError(t, reconciler.updateStatusWithRetry(ctx, &p, key, nil, false, time.Time{}))
+
+		var final attunev1alpha1.AttunePolicy
+		require.NoError(t, fakeClient.Get(ctx, key, &final))
+		require.Len(t, final.Status.ResizeHistory, 5)
+		reverts := 0
+		for _, entry := range final.Status.ResizeHistory[len(final.Status.ResizeHistory)-5:] {
+			if entry.Result == attunev1alpha1.ResizeResultReverted {
+				reverts++
+			}
+		}
+		assert.Equal(t, 3, reverts)
+		cond := degraded(t, &final)
+		require.NotNil(t, cond)
+		assert.Equal(t, metav1.ConditionTrue, cond.Status)
+		assert.Equal(t, attunev1alpha1.ReasonHighRevertRate, cond.Reason)
+	})
+
+	t.Run("fetched successes that leave the revert window clear Degraded", func(t *testing.T) {
+		policy := newTestPolicy("clear-policy", "default")
+		reconciler, fakeClient := newReconcilerForReconcile(&mockCollector{}, policy)
+		ctx := context.Background()
+		key := types.NamespacedName{Name: "clear-policy", Namespace: "default"}
+
+		snapshot := []attunev1alpha1.ResizeHistoryEntry{
+			row(1, attunev1alpha1.ResizeResultReverted),
+			row(2, attunev1alpha1.ResizeResultReverted),
+			row(3, attunev1alpha1.ResizeResultReverted),
+			row(4, attunev1alpha1.ResizeResultSuccess),
+			row(5, attunev1alpha1.ResizeResultSuccess),
+		}
+		stored := append(append([]attunev1alpha1.ResizeHistoryEntry{}, snapshot...),
+			row(6, attunev1alpha1.ResizeResultSuccess),
+			row(7, attunev1alpha1.ResizeResultSuccess),
+			row(8, attunev1alpha1.ResizeResultSuccess),
+			row(9, attunev1alpha1.ResizeResultSuccess),
+			row(10, attunev1alpha1.ResizeResultSuccess),
+		)
+
+		var concurrent attunev1alpha1.AttunePolicy
+		require.NoError(t, fakeClient.Get(ctx, key, &concurrent))
+		concurrent.Status.ResizeHistory = stored
+		require.NoError(t, fakeClient.Status().Update(ctx, &concurrent))
+
+		var p attunev1alpha1.AttunePolicy
+		require.NoError(t, fakeClient.Get(ctx, key, &p))
+		require.NoError(t, fakeClient.Get(ctx, key, &concurrent))
+		staleRV := p.ResourceVersion
+		if concurrent.Annotations == nil {
+			concurrent.Annotations = map[string]string{}
+		}
+		concurrent.Annotations["bump"] = "1"
+		require.NoError(t, fakeClient.Update(ctx, &concurrent))
+		require.NoError(t, fakeClient.Get(ctx, key, &p))
+		p.ResourceVersion = staleRV
+		p.Status.ResizeHistory = snapshot
+		reconciler.setDegradedCondition(&p)
+		require.NotNil(t, degraded(t, &p))
+
+		require.NoError(t, reconciler.updateStatusWithRetry(ctx, &p, key, nil, false, time.Time{}))
+
+		var final attunev1alpha1.AttunePolicy
+		require.NoError(t, fakeClient.Get(ctx, key, &final))
+		require.GreaterOrEqual(t, len(final.Status.ResizeHistory), 5)
+		tail := final.Status.ResizeHistory[len(final.Status.ResizeHistory)-5:]
+		for _, entry := range tail {
+			assert.Equal(t, attunev1alpha1.ResizeResultSuccess, entry.Result)
+		}
+		assert.Nil(t, degraded(t, &final))
+	})
+}
+
 func TestUpdateStatusWithRetry_PreservesHigherResizedCount(t *testing.T) {
 	idleCond := metav1.Condition{
 		Type:    attunev1alpha1.ConditionResizing,

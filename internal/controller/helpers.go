@@ -1859,6 +1859,8 @@ func stripRecommendationClocks(recs []attunev1alpha1.WorkloadRecommendation) {
 // retained history, and not a stale lifetime count.
 // Resizing is recomputed after the merge so a retry cannot persist
 // Resized >= 1 with Idle or CooldownActive chosen while the count was 0.
+// Degraded is recomputed from the merged tail. The pre-write condition
+// still describes the snapshot window.
 // A status that only differs by LastReconcileTime is left unwritten.
 func (r *AttunePolicyReconciler) updateStatusWithRetry(
 	ctx context.Context,
@@ -1910,6 +1912,9 @@ func (r *AttunePolicyReconciler) updateStatusWithRetry(
 		// Recompute after Resized changes. The condition chosen before
 		// the first write still describes the pre-merge count.
 		r.setResizingCondition(policy, cooldownActive)
+		// The merged tail can add or drop reverts. Degraded was chosen
+		// from the pre-merge window.
+		r.setDegradedCondition(policy)
 	}
 	return r.writeStatusKeepingSpec(ctx, policy)
 }
