@@ -1084,7 +1084,7 @@ kubectl attune history -n <ns>
 | Signal | Meaning | Operator behavior |
 |--------|---------|-------------------|
 | **Deferred** | Kubelet accepted the request but cannot apply it yet (often free request capacity on the node). Pod condition `PodResizePending` reason `Deferred`. | Pod is **not eligible** for a new resize until the condition clears. **Retry**: every reconcile after eligibility returns (no extra config). Safety observation does not finish while the resize is Deferred or `PodResizeInProgress`. |
-| **Infeasible** | Kubelet cannot complete the resize in-place on this node. | With default `resizeMethod: InPlaceOnly`, skip + history `Failed`/`infeasible` + event `InfeasibleBlocked`. With `InPlaceOrRecreate`, attempt eviction fallback (PDB / last live Running replica). Infeasible does not hold the safety observation clock. |
+| **Infeasible** | Kubelet cannot complete the resize in-place on this node. | With default `resizeMethod: InPlaceOnly`, skip + history `Failed`/`infeasible` + event `InfeasibleBlocked`. With `InPlaceOrRecreate`, attempt eviction fallback (PDB / last Ready replica). Infeasible does not hold the safety observation clock. |
 
 `attune.io/resize-apply-pending=true` means the original observation
 period already elapsed while the resize was still Deferred or in
@@ -1126,13 +1126,13 @@ kubectl get pod <pod> -o jsonpath='{range .status.conditions[?(@.type=="PodResiz
 
 - **Deferred**: skip until kubelet clears `PodResizePending`; next reconcile retries. No max deferred age cut-off (watch `attune_deferred_age_seconds` and `ResizeBlocked` message for escalation).
 - **Infeasible + InPlaceOnly**: skip every cycle until the condition clears or you change `resizeMethod` / capacity.
-- **Infeasible + InPlaceOrRecreate**: one eviction attempt per container resize path. History reason is `eviction_last_replica` when only one live Running replica remains, `eviction_denied` when the Eviction API rejects (PDB), or `eviction_list_failed` / `eviction_no_selector` when the live count cannot be taken. The next cycle may try again. If `templatePersistence.when=AfterSuccessfulResize` is enabled, a successful Eviction also patches the template so the replacement is not supposed to boot at the old request.
+- **Infeasible + InPlaceOrRecreate**: one eviction attempt per container resize path. History reason is `eviction_last_replica` when fewer than two Ready replicas remain, `eviction_denied` when the Eviction API rejects (PDB), or `eviction_list_failed` / `eviction_no_selector` when the live count cannot be taken. The next cycle may try again. If `templatePersistence.when=AfterSuccessfulResize` is enabled, a successful Eviction also patches the template so the replacement is not supposed to boot at the old request.
 
 ### InPlaceOrRecreate but no eviction
 
 **Symptom**: `resizeMethod` is `InPlaceOrRecreate`, the pod is Infeasible, but it is not evicted. History shows `Failed` / `eviction_last_replica`. Event `EvictionBlocked`.
 
-**Cause**: Only one live Running replica. The last-replica guard lists pods through the typed Clientset and counts `status.phase=Running` with no deletion timestamp. `spec.replicas` and NotReady or Pending pods do not count.
+**Cause**: Fewer than two Ready replicas. The last-replica guard lists pods through the typed Clientset and counts pods with `status.phase=Running`, Ready condition True, and no deletion timestamp. `spec.replicas`, Pending pods, and Running pods that are NotReady do not count.
 
 HPA `ScaledToZero=True` is not a manual scale-down. Attune skips apply
 for that workload (including eviction) so leftover Running pods are
@@ -1140,7 +1140,7 @@ not evicted to finish scale-to-zero. A Deployment with
 `spec.replicas` greater than 0 and `status.replicas` 0 is still
 active.
 
-**Fix**: Scale until at least two pods are Running, or wait for another replica to become Running.
+**Fix**: Scale until at least two pods are Ready, or wait for another replica to become Ready.
 
 ### HPA ScaledToZero left leftover pods at old requests
 

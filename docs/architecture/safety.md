@@ -343,11 +343,12 @@ skipped (fail-closed). Decreases still proceed. See
 When `resizeMethod` is `InPlaceOrRecreate` and in-place resize cannot
 proceed, the operator may evict the pod. Before calling the Eviction API
 it lists matching pods through the typed Clientset (live API, not the
-informer cache) and counts only pods with `status.phase=Running` and no
-`deletionTimestamp`.
+informer cache) and counts pods with `status.phase=Running`, Ready
+condition `True`, and no `deletionTimestamp`.
 
-`spec.replicas` and NotReady or Pending pods do not count. A Deployment
-with `replicas: 3` and only one Running pod is treated as a last replica.
+`spec.replicas`, Pending pods, and Running pods that are NotReady do not
+count. A Deployment with `replicas: 3` and only one Ready pod is treated
+as a last replica.
 History reason is `eviction_last_replica` and the operator emits
 `EvictionBlocked`. A missing selector or a list failure emits the same
 event with reason `eviction_no_selector` or `eviction_list_failed`. A

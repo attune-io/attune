@@ -430,7 +430,7 @@ func TestResizeContainer_InfeasibleLastReplicaRecordsReason(t *testing.T) {
 	select {
 	case event := <-recorder.Events:
 		assert.Contains(t, event, "EvictionBlocked")
-		assert.Contains(t, event, "live Running")
+		assert.Contains(t, event, "1 Ready replica")
 	default:
 		t.Error("expected EvictionBlocked event but none was emitted")
 	}

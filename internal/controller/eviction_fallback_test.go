@@ -194,11 +194,84 @@ func TestTryEvictionFallback_SkipsLastReplica(t *testing.T) {
 	select {
 	case event := <-recorder.Events:
 		assert.Contains(t, event, "EvictionBlocked")
-		assert.Contains(t, event, "1 live Running replica")
+		assert.Contains(t, event, "1 Ready replica")
 		assert.Contains(t, event, "spec.replicas")
 		assert.Contains(t, event, "NotReady")
 	default:
 		t.Error("expected EvictionBlocked event but none was emitted")
+	}
+}
+
+func TestPodCountsTowardLastReplica(t *testing.T) {
+	now := metav1.Now()
+	ready := newTestPod("ready", "default", map[string]string{"app": "api"})
+	notReady := ready.DeepCopy()
+	notReady.Status.Conditions = nil
+	readyFalse := ready.DeepCopy()
+	readyFalse.Status.Conditions = []corev1.PodCondition{{
+		Type:   corev1.PodReady,
+		Status: corev1.ConditionFalse,
+	}}
+	pending := ready.DeepCopy()
+	pending.Status.Phase = corev1.PodPending
+	deleting := ready.DeepCopy()
+	deleting.DeletionTimestamp = &now
+
+	tests := []struct {
+		name string
+		pod  *corev1.Pod
+		want bool
+	}{
+		{name: "ready running", pod: ready, want: true},
+		{name: "running without ready condition", pod: notReady, want: false},
+		{name: "ready false", pod: readyFalse, want: false},
+		{name: "pending even if ready", pod: pending, want: false},
+		{name: "deleting ready", pod: deleting, want: false},
+		{name: "nil", pod: nil, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, podCountsTowardLastReplica(tt.pod))
+		})
+	}
+}
+
+func TestTryEvictionFallback_NotReadyRunningDoesNotCount(t *testing.T) {
+	readyPod := newTestPod("api-server-abc-1", "default", map[string]string{"app": "api-server"})
+	notReady := newTestPod("api-server-abc-2", "default", map[string]string{"app": "api-server"})
+	notReady.Status.Conditions = nil
+	deploy := newTestDeployment("api-server", "default", map[string]string{"app": "api-server"})
+	policy := newTestPolicy("test-policy", "default")
+	policy.Spec.UpdateStrategy.ResizeMethod = attunev1alpha1.ResizeMethodInPlaceOrRecreate
+
+	clientset := kubefake.NewSimpleClientset(readyPod, notReady)
+	scheme := testScheme()
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(policy, deploy, readyPod, notReady).Build()
+	recorder := events.NewFakeRecorder(10)
+	r := NewAttunePolicyReconciler()
+	r.Client = fakeClient
+	r.Scheme = scheme
+	r.Clientset = clientset
+	r.Recorder = recorder
+	resizer := resize.NewPodResizer(clientset, ctrl.Log)
+
+	evicted, reason := r.tryEvictionFallback(context.Background(), policy, readyPod, deploy,
+		"api-server", "app", resizer)
+	assert.False(t, evicted, "a Running NotReady peer must not make the only Ready pod evictable")
+	assert.Equal(t, reasonEvictionLastReplica, reason)
+
+	select {
+	case event := <-recorder.Events:
+		assert.Contains(t, event, "1 Ready replica")
+		assert.Contains(t, event, "NotReady")
+	default:
+		t.Error("expected EvictionBlocked event but none was emitted")
+	}
+	for _, a := range clientset.Actions() {
+		if a.GetVerb() == "create" && a.GetResource().Resource == "pods" && a.GetSubresource() == "eviction" {
+			t.Error("eviction should not be attempted when only one pod is Ready")
+		}
 	}
 }
 

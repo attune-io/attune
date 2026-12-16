@@ -84,7 +84,7 @@ const (
 	reasonEvictionDenied      = "eviction_denied"
 
 	// evictionReplicaPageSize is the live last-replica List page size.
-	// Count stops as soon as two Running pods are visible.
+	// Count stops as soon as two Ready pods are visible.
 	evictionReplicaPageSize = int64(50)
 )
 
@@ -106,7 +106,8 @@ func (r *AttunePolicyReconciler) tryEvictionFallback(
 ) (evicted bool, reason string) {
 	logger := log.FromContext(ctx)
 
-	// Safety: never evict the last replica. Count live Running pods.
+	// Safety: never evict the last Ready replica. Pending and NotReady
+	// pods do not count, even when their phase is Running.
 	podSel, selErr := r.podSelector(workload)
 	if selErr != nil || podSel == nil {
 		logger.Info("Skipping eviction fallback: workload has no pod selector labels",
@@ -128,12 +129,12 @@ func (r *AttunePolicyReconciler) tryEvictionFallback(
 	}
 
 	// Serialize List + count + Evict per workload so two resize goroutines
-	// cannot both observe running==2 and take the Deployment to zero.
+	// cannot both observe two Ready pods and take the Deployment to zero.
 	lockKey := pod.Namespace + "/" + workloadName
 	mu := r.acquireEvictionLock(lockKey)
 	defer r.releaseEvictionLock(lockKey, mu)
 
-	running, err := r.countLiveRunningReplicas(ctx, pod.Namespace, podSel)
+	ready, err := r.countLiveReadyReplicas(ctx, pod.Namespace, podSel)
 	if err != nil {
 		logger.Error(err, "Cannot list pods for eviction safety check, skipping eviction")
 		operatormetrics.EvictionTotal.WithLabelValues(pod.Namespace, workloadName, "list_failed").Inc()
@@ -142,13 +143,13 @@ func (r *AttunePolicyReconciler) tryEvictionFallback(
 			pod.Name, workloadName, err)
 		return false, reasonEvictionListFailed
 	}
-	if running <= 1 {
-		logger.Info("Skipping eviction fallback: would evict the last running replica",
-			"pod", pod.Name, "workload", workloadName, "liveRunning", running)
+	if ready <= 1 {
+		logger.Info("Skipping eviction fallback: would evict the last Ready replica",
+			"pod", pod.Name, "workload", workloadName, "readyReplicas", ready)
 		operatormetrics.EvictionTotal.WithLabelValues(pod.Namespace, workloadName, "last_replica").Inc()
 		r.emitEventOnce(policy, corev1.EventTypeWarning, "EvictionBlocked", "resize",
-			"Eviction fallback blocked for pod %s in workload %s: %d live Running replica(s); spec.replicas and NotReady pods do not count",
-			pod.Name, workloadName, running)
+			"Eviction fallback blocked for pod %s in workload %s: %d Ready replica(s); spec.replicas, Pending, and NotReady pods do not count",
+			pod.Name, workloadName, ready)
 		return false, reasonEvictionLastReplica
 	}
 
@@ -218,12 +219,14 @@ func (r *AttunePolicyReconciler) releaseEvictionLock(key string, e *evictionLock
 	e.mu.Unlock()
 }
 
-// countLiveRunningReplicas lists matching pods through the typed Clientset
-// (live API, not the informer cache) and counts Running pods with no
-// deletion timestamp. Pages with Limit and returns as soon as running>1.
+// countLiveReadyReplicas lists matching pods through the typed Clientset
+// (live API, not the informer cache). A pod counts only when it is
+// Running, Ready, and has no deletion timestamp. Pending and NotReady
+// pods do not count, and spec.replicas is not consulted. Pages with
+// Limit and returns as soon as the count is greater than one.
 // ResourceVersion is left empty (not "0") so the list is consistent.
 // A list error is returned so the caller can fail closed.
-func (r *AttunePolicyReconciler) countLiveRunningReplicas(
+func (r *AttunePolicyReconciler) countLiveReadyReplicas(
 	ctx context.Context,
 	namespace string,
 	selector labels.Selector,
@@ -233,7 +236,7 @@ func (r *AttunePolicyReconciler) countLiveRunningReplicas(
 	}
 	selectorString := selector.String()
 	continueToken := ""
-	running := 0
+	ready := 0
 	for {
 		podList, err := r.Clientset.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{
 			LabelSelector: selectorString,
@@ -245,18 +248,35 @@ func (r *AttunePolicyReconciler) countLiveRunningReplicas(
 		}
 		for i := range podList.Items {
 			p := &podList.Items[i]
-			if p.Status.Phase == corev1.PodRunning && p.DeletionTimestamp == nil {
-				running++
-				if running > 1 {
-					return running, nil
+			if podCountsTowardLastReplica(p) {
+				ready++
+				if ready > 1 {
+					return ready, nil
 				}
 			}
 		}
 		if podList.Continue == "" {
-			return running, nil
+			return ready, nil
 		}
 		continueToken = podList.Continue
 	}
+}
+
+// podCountsTowardLastReplica reports whether evicting this pod would
+// remove a serving replica. Phase Running is not enough: a NotReady
+// pod is not serving traffic, so it must not keep the last Ready pod
+// eligible for eviction.
+func podCountsTowardLastReplica(p *corev1.Pod) bool {
+	if p == nil || p.Status.Phase != corev1.PodRunning || p.DeletionTimestamp != nil {
+		return false
+	}
+	for i := range p.Status.Conditions {
+		c := &p.Status.Conditions[i]
+		if c.Type == corev1.PodReady && c.Status == corev1.ConditionTrue {
+			return true
+		}
+	}
+	return false
 }
 
 // checkPendingSafetyObservations checks pods that were previously resized and

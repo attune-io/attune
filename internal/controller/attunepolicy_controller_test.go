@@ -151,6 +151,10 @@ func newTestPod(name, namespace string, labels map[string]string) *corev1.Pod {
 		},
 		Status: corev1.PodStatus{
 			Phase: corev1.PodRunning,
+			Conditions: []corev1.PodCondition{{
+				Type:   corev1.PodReady,
+				Status: corev1.ConditionTrue,
+			}},
 		},
 	}
 }
@@ -276,7 +280,13 @@ func newResizePod(deployName string, cpuReq, memReq, cpuLim, memLim string) *cor
 				},
 			},
 		},
-		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			Conditions: []corev1.PodCondition{{
+				Type:   corev1.PodReady,
+				Status: corev1.ConditionTrue,
+			}},
+		},
 	}
 }
 
