@@ -761,17 +761,18 @@ func (r *AttunePolicyReconciler) executeResizes(
 			continue
 		}
 		var selectedPods []corev1.Pod
-		if wlMode == attunev1alpha1.UpdateTypeOneShot {
+		switch wlMode {
+		case attunev1alpha1.UpdateTypeOneShot:
 			// OneShot walks remaining replicas; selectPodsForResize OneShot
 			// is eligible[:1] and would pin the first replica forever (#682).
 			selectedPods = r.firstOneShotPodNeedingResizePinned(ctx, policy, eligiblePods, rec, checks, pinLiveCPU)
-		} else if wlMode == attunev1alpha1.UpdateTypeCanary {
+		case attunev1alpha1.UpdateTypeCanary:
 			var recorded []string
 			if policy.Status.Canary != nil {
 				recorded = policy.Status.Canary.Pods
 			}
 			selectedPods = selectCanaryPods(eligiblePods, canaryPct, recorded)
-		} else {
+		default:
 			selectedPods = selectPodsForResize(eligiblePods, wlMode, canaryPct)
 		}
 		logger.V(1).Info("Pod selection for resize",
