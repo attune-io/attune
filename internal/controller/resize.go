@@ -260,7 +260,52 @@ func (r *AttunePolicyReconciler) applyLiveResizeTarget(
 		}
 		meta.DestClamped = resize.ClampRequestsToLimits(&applied)
 	}
+	applied = pinLiveRequestWhenDecreaseBlocked(policy, pod, containerRec.Name, applied)
 	return applied, meta
+}
+
+// pinLiveRequestWhenDecreaseBlocked keeps a live request that is already
+// above the target when that resource cannot be decreased. rec.Current is
+// the workload template and stays behind an in-place increase when
+// template persistence is off.
+func pinLiveRequestWhenDecreaseBlocked(
+	policy *attunev1alpha1.AttunePolicy,
+	pod *corev1.Pod,
+	containerName string,
+	target corev1.ResourceRequirements,
+) corev1.ResourceRequirements {
+	if pod == nil || target.Requests == nil {
+		return target
+	}
+	c := findContainerByName(pod, containerName)
+	if c == nil || c.Resources.Requests == nil {
+		return target
+	}
+	cpuOK, memOK := containerDecreaseAllowed(policy, containerName)
+	target = pinOneLiveRequest(target, c, corev1.ResourceCPU, !cpuOK)
+	target = pinOneLiveRequest(target, c, corev1.ResourceMemory, !memOK)
+	return target
+}
+
+func pinOneLiveRequest(target corev1.ResourceRequirements, c *corev1.Container, res corev1.ResourceName, block bool) corev1.ResourceRequirements {
+	if !block {
+		return target
+	}
+	live, ok := c.Resources.Requests[res]
+	if !ok || live.Sign() <= 0 {
+		return target
+	}
+	desired, ok := target.Requests[res]
+	if !ok || live.Cmp(desired) <= 0 {
+		return target
+	}
+	target.Requests[res] = live.DeepCopy()
+	if lim, has := target.Limits[res]; has && lim.Cmp(live) < 0 {
+		if liveLim, hasLive := c.Resources.Limits[res]; hasLive && liveLim.Cmp(live) >= 0 {
+			target.Limits[res] = liveLim.DeepCopy()
+		}
+	}
+	return target
 }
 
 // pinOOMMemoryWhenDecreaseBlocked runs before ResolveAppliedTarget.

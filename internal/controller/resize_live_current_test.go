@@ -119,6 +119,52 @@ func TestShouldSkipResize_QuotaBaselineUsesLiveNotTemplate(t *testing.T) {
 	assert.Empty(t, reason)
 }
 
+func TestApplyLiveResizeTarget_AllowDecreaseFalseKeepsLiveRequest(t *testing.T) {
+	r := NewAttunePolicyReconciler()
+	no := false
+	policy := &attunev1alpha1.AttunePolicy{
+		Spec: attunev1alpha1.AttunePolicySpec{
+			CPU: attunev1alpha1.ResourceConfig{AllowDecrease: &no},
+		},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-pod", Namespace: "default"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{
+				Name: "app",
+				Resources: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("500m"),
+						corev1.ResourceMemory: resource.MustParse("1Gi"),
+					},
+				},
+			}},
+		},
+	}
+	containerRec := attunev1alpha1.ContainerRecommendation{
+		Name: "app",
+		Current: attunev1alpha1.ResourceValues{
+			CPURequest:    resource.MustParse("100m"),
+			MemoryRequest: resource.MustParse("256Mi"),
+		},
+		Recommended: attunev1alpha1.ResourceValues{
+			CPURequest:    resource.MustParse("200m"),
+			MemoryRequest: resource.MustParse("512Mi"),
+		},
+	}
+	target := corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("200m"),
+			corev1.ResourceMemory: resource.MustParse("512Mi"),
+		},
+	}
+	applied, _ := r.applyLiveResizeTarget(policy, pod, containerRec, target)
+	assert.True(t, applied.Requests.Cpu().Equal(resource.MustParse("500m")),
+		"cpu allowDecrease false must keep live 500m, got %s", applied.Requests.Cpu().String())
+	assert.True(t, applied.Requests.Memory().Equal(resource.MustParse("1Gi")),
+		"default memory allowDecrease false must keep live 1Gi, got %s", applied.Requests.Memory().String())
+}
+
 func TestLiveContainerCurrent_PrefersLiveOverTemplate(t *testing.T) {
 	pod := newResizePod("api-server", "500m", "1Gi", "1000m", "2Gi")
 	rec := attunev1alpha1.ContainerRecommendation{

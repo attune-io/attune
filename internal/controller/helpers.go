@@ -2083,6 +2083,27 @@ func setRecommendationGauges(namespace, workloadName, containerName string, rec 
 	operatormetrics.Confidence.WithLabelValues(namespace, workloadName, containerName).Set(rec.Confidence)
 }
 
+// decreaseHold is the request allowDecrease must not go below. The
+// workload template is stale after an in-place resize, so a higher live
+// request on any pod wins.
+func decreaseHold(template resource.Quantity, pods []corev1.Pod, container string, res corev1.ResourceName) resource.Quantity {
+	hold := template
+	for i := range pods {
+		c := findContainerByName(&pods[i], container)
+		if c == nil || c.Resources.Requests == nil {
+			continue
+		}
+		q, ok := c.Resources.Requests[res]
+		if !ok {
+			continue
+		}
+		if q.Cmp(hold) > 0 {
+			hold = q
+		}
+	}
+	return hold
+}
+
 // enforceAllowDecrease clamps a recommendation to the current value when
 // decreases are not allowed. It emits a DecreaseSuppressed event and
 // updates the explanation. Returns the (possibly clamped) recommendation.

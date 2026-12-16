@@ -141,8 +141,9 @@ func (r *AttunePolicyReconciler) computeVPARecommendationsForWorkload(
 		// Compute CPU recommendation through the standard engine pipeline.
 		if vpaRec.CPUSet {
 			var cpuExplain recommendation.RecommendationExplanation
-			cpuRec, cpuExplain, _ = cpuForContainer.RecommendWithExplanation(cpuProfile, cRec.Current.CPURequest)
-			cpuRec = r.enforceAllowDecrease(cpuAllowDecrease, cpuRec, cRec.Current.CPURequest, &cpuExplain, policy, containerName, "CPU")
+			cpuHold := decreaseHold(cRec.Current.CPURequest, pods, containerName, corev1.ResourceCPU)
+			cpuRec, cpuExplain, _ = cpuForContainer.RecommendWithExplanation(cpuProfile, cpuHold)
+			cpuRec = r.enforceAllowDecrease(cpuAllowDecrease, cpuRec, cpuHold, &cpuExplain, policy, containerName, "CPU")
 			cRec.Recommended.CPURequest = cpuRec
 			explanation.CPU = toAPIRecommendationExplanation(cpuExplain)
 			cpuApplied = true
@@ -154,8 +155,9 @@ func (r *AttunePolicyReconciler) computeVPARecommendationsForWorkload(
 		ratioSet := memoryFromCPURatioSet(policy)
 		if cpuApplied && ratioSet && explanation.CPU != nil {
 			ratio := parseFloat64Ratio(*policy.Spec.Memory.MemoryFromCPURatio)
+			memHold := decreaseHold(cRec.Current.MemoryRequest, pods, containerName, corev1.ResourceMemory)
 			memRec, memExplain, applied := deriveMemoryFromCPU(
-				cpuRec, ratio, memForContainer, vpaDataPoints, cRec.Current.MemoryRequest, memAllowDecrease)
+				cpuRec, ratio, memForContainer, vpaDataPoints, memHold, memAllowDecrease)
 			if applied {
 				cRec.Recommended.MemoryRequest = memRec
 				memExplain.FinalAdjustment = appendNote(memExplain.FinalAdjustment,
@@ -182,8 +184,9 @@ func (r *AttunePolicyReconciler) computeVPARecommendationsForWorkload(
 			continue
 		}
 		if explanation.Memory == nil && vpaRec.MemorySet && !ratioSet {
-			memRec, memExplain, _ := memForContainer.RecommendWithExplanation(memProfile, cRec.Current.MemoryRequest)
-			memRec = r.enforceAllowDecrease(memAllowDecrease, memRec, cRec.Current.MemoryRequest, &memExplain, policy, containerName, "memory")
+			memHold := decreaseHold(cRec.Current.MemoryRequest, pods, containerName, corev1.ResourceMemory)
+			memRec, memExplain, _ := memForContainer.RecommendWithExplanation(memProfile, memHold)
+			memRec = r.enforceAllowDecrease(memAllowDecrease, memRec, memHold, &memExplain, policy, containerName, "memory")
 			cRec.Recommended.MemoryRequest = memRec
 			explanation.Memory = toAPIRecommendationExplanation(memExplain)
 		}

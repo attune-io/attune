@@ -587,8 +587,9 @@ func (r *AttunePolicyReconciler) recommendContainer(
 			cpuInput = cpuSurge.profile
 			cpuEng = cpuEngine.ForSurge(cpuSurge.percentile)
 		}
-		cpuRec, cpuExplain, _ := cpuEng.RecommendWithExplanation(cpuInput, rec.Current.CPURequest)
-		cpuRec = r.enforceAllowDecrease(cpuAllowDecrease, cpuRec, rec.Current.CPURequest, &cpuExplain, policy, containerName, "CPU")
+		cpuHold := decreaseHold(rec.Current.CPURequest, pods, containerName, corev1.ResourceCPU)
+		cpuRec, cpuExplain, _ := cpuEng.RecommendWithExplanation(cpuInput, cpuHold)
+		cpuRec = r.enforceAllowDecrease(cpuAllowDecrease, cpuRec, cpuHold, &cpuExplain, policy, containerName, "CPU")
 		if cpuSurge.fired {
 			cpuExplain.FinalAdjustment = appendNote(cpuExplain.FinalAdjustment, surgeNote)
 		}
@@ -601,8 +602,9 @@ func (r *AttunePolicyReconciler) recommendContainer(
 	if memoryFromCPURatioSet(policy) && explanation.CPU != nil {
 		ratio := parseFloat64Ratio(*policy.Spec.Memory.MemoryFromCPURatio)
 		allowDecrease := memAllowDecrease
+		memHold := decreaseHold(rec.Current.MemoryRequest, pods, containerName, corev1.ResourceMemory)
 		memRec, memExplain, applied := deriveMemoryFromCPU(
-			rec.Recommended.CPURequest, ratio, memEngine, minimumDataPoints, rec.Current.MemoryRequest, allowDecrease)
+			rec.Recommended.CPURequest, ratio, memEngine, minimumDataPoints, memHold, allowDecrease)
 		if applied {
 			rec.Recommended.MemoryRequest = memRec
 			memExplain.FinalAdjustment = appendNote(memExplain.FinalAdjustment,
@@ -618,8 +620,9 @@ func (r *AttunePolicyReconciler) recommendContainer(
 			memInput = memSurge.profile
 			memEng = memEngine.ForSurge(memSurge.percentile)
 		}
-		memRec, memExplain, _ := memEng.RecommendWithExplanation(memInput, rec.Current.MemoryRequest)
-		memRec = r.enforceAllowDecrease(memAllowDecrease, memRec, rec.Current.MemoryRequest, &memExplain, policy, containerName, "memory")
+		memHold := decreaseHold(rec.Current.MemoryRequest, pods, containerName, corev1.ResourceMemory)
+		memRec, memExplain, _ := memEng.RecommendWithExplanation(memInput, memHold)
+		memRec = r.enforceAllowDecrease(memAllowDecrease, memRec, memHold, &memExplain, policy, containerName, "memory")
 		if memSurge.fired {
 			memExplain.FinalAdjustment = appendNote(memExplain.FinalAdjustment, surgeNote)
 		}
