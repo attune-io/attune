@@ -6,6 +6,16 @@ The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.42](https://github.com/attune-io/attune/compare/v0.1.41...v0.1.42) (2026-12-16)
+
+
+### Bug Fixes
+
+* close quota, scrape, and ci review findings ([#1228](https://github.com/attune-io/attune/issues/1228)) ([e995045](https://github.com/attune-io/attune/commit/e995045cdbcab638f0ae49573017f9a93dd67037))
+* correct envelope revert, notready time, rate clamp, and explain ([#1235](https://github.com/attune-io/attune/issues/1235)) ([548483e](https://github.com/attune-io/attune/commit/548483ecb2b3b36a9da334071c6f2abcf3a6626f)), closes [#1230](https://github.com/attune-io/attune/issues/1230) [#1231](https://github.com/attune-io/attune/issues/1231) [#1232](https://github.com/attune-io/attune/issues/1232) [#1233](https://github.com/attune-io/attune/issues/1233)
+* keep the recorded canary pods across reconciles ([#1236](https://github.com/attune-io/attune/issues/1236)) ([fe3bf88](https://github.com/attune-io/attune/commit/fe3bf8870609655beff1d7252ba6051ddcbad1af))
+* restore requests-only reverts and reject bare limit multipliers ([#1234](https://github.com/attune-io/attune/issues/1234)) ([3aad7a1](https://github.com/attune-io/attune/commit/3aad7a1816ee072fcf93aab0c1daaa9e80afe6ca))
+
 ## [0.1.41](https://github.com/attune-io/attune/compare/v0.1.40...v0.1.41) (2026-12-10)
 
 
