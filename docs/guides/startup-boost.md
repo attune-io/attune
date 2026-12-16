@@ -170,10 +170,11 @@ includes a Startup Boost panel that visualizes this metric.
   the pod owner is a CronJob or Job, because those pods cannot be
   resized in place. Observe mode never applies a boost.
 - `maxCpuIncreasePerMinute`, `maxMemoryIncreasePerMinute`,
-  `maxTotalCpuIncrease`, and `maxTotalMemoryIncrease` apply to a startup
-  boost. An increase larger than the cap is skipped. A boost that fits
-  spends the same per-minute bucket as a steady resize. Expiry is a
-  decrease and does not spend the bucket.
+  `maxTotalCpuIncrease`, and `maxTotalMemoryIncrease` apply to an
+  in-place startup boost. An increase larger than the cap is skipped.
+  A boost that fits spends the same per-minute bucket as a steady
+  resize. Expiry is a decrease and does not spend the bucket. The
+  CREATE webhook sets the initial request and does not draw that bucket.
 - `updateStrategy.schedule` does not gate startup boost. Apply, expiry,
   and the CREATE webhook still run while the window is closed. A pod
   that starts outside the window gets the boost, and a boost that
