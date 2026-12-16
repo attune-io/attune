@@ -533,30 +533,7 @@ func (r *AttunePolicyReconciler) executeResizes(
 		memCap = policy.Spec.UpdateStrategy.MaxTotalMemoryIncrease.Value()
 		memBudget = memCap
 	}
-	var rateBucket *increaseRateBucket
-	cpuRate, memRate := int64(-1), int64(-1)
-	if q := policy.Spec.UpdateStrategy.MaxCPUIncreasePerMinute; q != nil {
-		cpuRate = q.MilliValue()
-	}
-	if q := policy.Spec.UpdateStrategy.MaxMemoryIncreasePerMinute; q != nil {
-		memRate = q.Value()
-	}
-	if cpuRate >= 0 || memRate >= 0 {
-		key := policy.Namespace + "/" + policy.Name
-		created := newIncreaseRateBucket(cpuRate, memRate, r.now())
-		if v, ok := r.increaseRates.Load(key); ok {
-			existing := v.(*increaseRateBucket)
-			if existing.cpuRate == cpuRate && existing.memRate == memRate {
-				rateBucket = existing
-			} else {
-				r.increaseRates.Store(key, created)
-				rateBucket = created
-			}
-		} else {
-			actual, _ := r.increaseRates.LoadOrStore(key, created)
-			rateBucket = actual.(*increaseRateBucket)
-		}
-	}
+	rateBucket := r.sharedIncreaseRateBucket(policy)
 	reserveBudget := func(cpuIncrease, memIncrease int64) bool {
 		budgetMu.Lock()
 		defer budgetMu.Unlock()

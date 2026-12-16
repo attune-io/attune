@@ -348,12 +348,23 @@ func (r *AttunePolicyReconciler) applyStartupBoosts(
 							"boostedCPU", boostedCPU.String())
 						continue
 					}
+					cpuIncrease, memIncrease := budgetIncrease(pod, c.Name, boostTarget)
+					rateBucket := r.sharedIncreaseRateBucket(policy)
+					cpuCap, memCap := increaseTotals(policy)
+					if budgetBlockPermanent(cpuIncrease, memIncrease, cpuCap, memCap, rateBucket) ||
+						(rateBucket != nil && !rateBucket.tryDraw(cpuIncrease, memIncrease, r.now())) {
+						r.recordBudgetBlock(logger, policy, pod.Name, c.Name, cpuIncrease, memIncrease, cpuCap, memCap, rateBucket)
+						continue
+					}
 					refreshed, err := r.boostResizeAndRefetch(ctx, resizer, pod, c.Name, boostTarget)
 					if err != nil {
 						// A non-nil pod means ResizePod rejected the write.
 						// A nil pod means the write landed and the re-fetch failed.
 						if refreshed != nil {
 							refundQuotaCharged(checks, scopePod, chargeCPU, chargeMem, chargeCPULim, chargeMemLim)
+							if rateBucket != nil {
+								rateBucket.refund(cpuIncrease, memIncrease)
+							}
 						}
 						operatormetrics.StartupBoostTotal.WithLabelValues(pod.Namespace, rec.Workload, "failed").Inc()
 						logger.Error(err, "Failed to apply startup CPU boost",

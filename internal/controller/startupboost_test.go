@@ -1196,6 +1196,72 @@ func TestApplyStartupBoosts_UsesLiveSpecAfterSameReconcileResize(t *testing.T) {
 	}
 }
 
+func TestApplyStartupBoosts_RateCapSkipsOversizedBoost(t *testing.T) {
+	scheme := testScheme()
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	perMinute := resource.MustParse("100m")
+	policy := &attunev1alpha1.AttunePolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-policy", Namespace: "default"},
+		Spec: attunev1alpha1.AttunePolicySpec{
+			CPU: attunev1alpha1.ResourceConfig{
+				StartupBoost: &attunev1alpha1.StartupBoost{
+					Multiplier: "3.0",
+					Duration:   metav1.Duration{Duration: 2 * time.Minute},
+				},
+			},
+			UpdateStrategy: &attunev1alpha1.UpdateStrategy{
+				MaxCPUIncreasePerMinute: &perMinute,
+			},
+		},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "my-app-abc",
+			Namespace:         "default",
+			CreationTimestamp: metav1.NewTime(now.Add(-30 * time.Second)),
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{
+				Name: "main",
+				Resources: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("100m"),
+						corev1.ResourceMemory: resource.MustParse("128Mi"),
+					},
+				},
+			}},
+		},
+	}
+	recs := []attunev1alpha1.WorkloadRecommendation{{
+		Workload: "my-app",
+		Kind:     "Deployment",
+		Containers: []attunev1alpha1.ContainerRecommendation{{
+			Name: "main",
+			Recommended: attunev1alpha1.ResourceValues{
+				CPURequest: resource.MustParse("200m"),
+			},
+		}},
+	}}
+	clientset := kubefake.NewSimpleClientset(pod.DeepCopy())
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pod.DeepCopy()).Build()
+	r := NewAttunePolicyReconciler()
+	r.Client = fakeClient
+	r.Scheme = scheme
+	r.Clientset = clientset
+	r.SetNowFunc(func() time.Time { return now })
+	r.applyStartupBoosts(context.Background(), policy, map[string][]corev1.Pod{"my-app": {*pod}}, recs,
+		resize.NewPodResizer(clientset, ctrl.Log.WithName("test")), nil)
+
+	got, err := clientset.CoreV1().Pods("default").Get(context.Background(), pod.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.True(t, got.Spec.Containers[0].Resources.Requests.Cpu().Equal(resource.MustParse("100m")),
+		"500m boost must stay under a 100m/min cap, got %s", got.Spec.Containers[0].Resources.Requests.Cpu().String())
+	for _, action := range clientset.Actions() {
+		assert.False(t, action.GetVerb() == "update" && action.GetSubresource() == "resize")
+	}
+}
+
 func TestApplyStartupBoosts_RetriesAnnotationWhenAlreadyBoosted(t *testing.T) {
 	// After a successful boost resize, if annotation persist fails, the
 	// next reconcile sees current >= boosted and must retry the annotation
