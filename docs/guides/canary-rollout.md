@@ -43,8 +43,9 @@ spec:
    targets based on Prometheus data.
 2. **Canary selection**: the operator picks `ceil(percentage * eligible / 100)`
    pods. Only running pods without an active resize or pending deletion qualify.
-   Pods already listed in `status.canary.pods` stay in that wave. A new pod
-   is added only when a listed pod is gone and the wave is still short.
+   Pods already listed in `status.canary.pods` stay in that wave, including
+   while a resize is still in progress. A new pod is added only when a
+   listed pod is gone and the wave is still short.
    Names are sorted, so a reshuffled list does not swap the wave.
 3. **In-place resize**: the operator calls `UpdateResize` on each selected pod.
 4. **Observation**: `status.canary.startTime` is set only after a successful

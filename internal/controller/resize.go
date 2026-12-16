@@ -112,29 +112,38 @@ func selectPodsForResize(pods []corev1.Pod, mode attunev1alpha1.UpdateType, cana
 // selectCanaryPods keeps the recorded canary wave until promotion.
 // The API list order is not stable. A later reconcile must not swap in
 // a different pod and grow the wave past the percentage. Recorded pods
-// that are still eligible fill the wave first. Names are sorted so the
+// that are still in the list fill the wave first, including a pod whose
+// resize is still in progress and therefore not eligible. A new pod is
+// added only when a recorded name is absent. Names are sorted so the
 // first wave is the same if the list comes back in another order.
 func selectCanaryPods(pods []corev1.Pod, percentage int32, recorded []string) []corev1.Pod {
-	eligible := make([]corev1.Pod, 0, len(pods))
-	for _, p := range pods {
-		if resize.IsEligibleForResize(&p) {
-			eligible = append(eligible, p)
-		}
-	}
-	if len(eligible) == 0 {
+	if len(pods) == 0 {
 		return nil
 	}
-	sort.Slice(eligible, func(i, j int) bool {
-		return eligible[i].Name < eligible[j].Name
+	sorted := append([]corev1.Pod(nil), pods...)
+	sort.Slice(sorted, func(i, j int) bool {
+		return sorted[i].Name < sorted[j].Name
 	})
-	count := int(percentage) * len(eligible) / 100
-	if count < 1 {
-		count = 1
+	eligible := make([]corev1.Pod, 0, len(sorted))
+	for i := range sorted {
+		if resize.IsEligibleForResize(&sorted[i]) {
+			eligible = append(eligible, sorted[i])
+		}
 	}
-	if count > len(eligible) {
-		count = len(eligible)
+	count := 0
+	if len(eligible) > 0 {
+		count = int(percentage) * len(eligible) / 100
+		if count < 1 {
+			count = 1
+		}
+		if count > len(eligible) {
+			count = len(eligible)
+		}
 	}
 	if len(recorded) == 0 {
+		if count == 0 {
+			return nil
+		}
 		return append([]corev1.Pod(nil), eligible[:count]...)
 	}
 	want := make(map[string]struct{}, len(recorded))
@@ -144,22 +153,34 @@ func selectCanaryPods(pods []corev1.Pod, percentage int32, recorded []string) []
 		}
 	}
 	pinned := make([]corev1.Pod, 0, count)
-	rest := make([]corev1.Pod, 0, len(eligible))
-	for _, p := range eligible {
-		if _, ok := want[p.Name]; ok {
-			pinned = append(pinned, p)
-		} else {
-			rest = append(rest, p)
+	held := 0
+	for i := range sorted {
+		p := &sorted[i]
+		if _, ok := want[p.Name]; !ok {
+			continue
 		}
+		if resize.IsEligibleForResize(p) {
+			pinned = append(pinned, *p)
+			continue
+		}
+		held++
 	}
 	if len(pinned) > count {
 		pinned = pinned[:count]
 	}
-	for _, p := range rest {
-		if len(pinned) >= count {
+	open := count - len(pinned) - held
+	if open <= 0 {
+		return pinned
+	}
+	for _, p := range eligible {
+		if open == 0 {
 			break
 		}
+		if _, ok := want[p.Name]; ok {
+			continue
+		}
 		pinned = append(pinned, p)
+		open--
 	}
 	return pinned
 }

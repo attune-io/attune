@@ -421,6 +421,32 @@ func TestSelectCanaryPods_KeepsRecordedPodWhenListOrderChanges(t *testing.T) {
 	assert.Equal(t, "pod-a", fresh[0].Name, "first wave is the lowest pod name")
 }
 
+func TestSelectCanaryPods_InProgressRecordedPodKeepsSlot(t *testing.T) {
+	inProgress := makeCanaryPod("pod-a", true, false)
+	inProgress.Status.Conditions = []corev1.PodCondition{{
+		Type:               corev1.PodConditionType("PodResizeInProgress"),
+		Status:             corev1.ConditionTrue,
+		LastTransitionTime: metav1.Now(),
+	}}
+	pods := []corev1.Pod{
+		inProgress,
+		makeCanaryPod("pod-b", true, false),
+		makeCanaryPod("pod-c", true, false),
+	}
+	got := selectCanaryPods(pods, 10, []string{"pod-a"})
+	assert.Empty(t, got, "an in-progress recorded pod keeps the only canary slot")
+}
+
+func TestSelectCanaryPods_ReplacesRecordedPodThatIsGone(t *testing.T) {
+	pods := []corev1.Pod{
+		makeCanaryPod("pod-c", true, false),
+		makeCanaryPod("pod-b", true, false),
+	}
+	got := selectCanaryPods(pods, 50, []string{"pod-a"})
+	require.Len(t, got, 1)
+	assert.Equal(t, "pod-b", got[0].Name, "a recorded pod missing from the list frees its slot")
+}
+
 func TestSelectPodsForResize_Canary_10PercentOf20(t *testing.T) {
 	pods := makeRunningPods(20)
 	selected := selectPodsForResize(pods, attunev1alpha1.UpdateTypeCanary, 10)
