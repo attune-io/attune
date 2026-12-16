@@ -894,7 +894,7 @@ On trigger:
 2. Emit Kubernetes event on the Pod
 3. Update AttunePolicy status with revert reason
 4. Increment revert counter
-5. Apply exponential backoff before retrying that workload (2x cooldown per revert)
+5. Apply exponential backoff before retrying that workload (2x cooldown per revert). CPU and memory history rows from that same resize count as one revert.
 
 ### 7.3 Conflict Detection
 

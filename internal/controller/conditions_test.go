@@ -495,6 +495,33 @@ func TestGetEffectiveCooldown_NoReverts(t *testing.T) {
 	assert.Equal(t, cooldown, r.getEffectiveCooldown(policy, ""))
 }
 
+func TestConsecutiveReverts_SameCycleCPUAndMemoryCountsOnce(t *testing.T) {
+	now := time.Date(2026, 9, 16, 8, 40, 48, 0, time.UTC)
+	earlier := now.Add(-time.Hour)
+	history := []attunev1alpha1.ResizeHistoryEntry{
+		{Workload: "api", Container: "app", Resource: "cpu", Result: attunev1alpha1.ResizeResultReverted, Timestamp: metav1.NewTime(earlier)},
+		{Workload: "api", Container: "app", Resource: "memory", Result: attunev1alpha1.ResizeResultReverted, Timestamp: metav1.NewTime(earlier)},
+		{Workload: "api", Container: "app", Resource: "cpu", Result: attunev1alpha1.ResizeResultReverted, Timestamp: metav1.NewTime(now)},
+		{Workload: "api", Container: "app", Resource: "memory", Result: attunev1alpha1.ResizeResultReverted, Timestamp: metav1.NewTime(now)},
+	}
+	assert.Equal(t, 2, consecutiveRevertsForWorkload(history, "api"), "two cycles, four rows")
+
+	oneCycle := history[2:]
+	assert.Equal(t, 1, consecutiveRevertsForWorkload(oneCycle, "api"), "cpu and memory from one resize")
+
+	r := NewAttunePolicyReconciler()
+	cooldown := time.Hour
+	policy := &attunev1alpha1.AttunePolicy{
+		Spec: attunev1alpha1.AttunePolicySpec{
+			UpdateStrategy: &attunev1alpha1.UpdateStrategy{
+				Cooldown: &metav1.Duration{Duration: cooldown},
+			},
+		},
+		Status: attunev1alpha1.AttunePolicyStatus{ResizeHistory: oneCycle},
+	}
+	assert.Equal(t, 2*cooldown, r.getEffectiveCooldown(policy, "api"))
+}
+
 func TestGetEffectiveCooldown_TwoReverts(t *testing.T) {
 	r := NewAttunePolicyReconciler()
 	cooldown := 1 * time.Hour

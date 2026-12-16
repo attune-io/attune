@@ -925,9 +925,11 @@ annotations. Unchanged skip does not rewrite wiped annotations
 ## Exponential Backoff
 
 When consecutive resizes of the **same workload** are reverted, that
-app's cooldown doubles per revert (capped at 16x). A successful resize
-on that app resets its multiplier. Other apps on the policy keep their
-own timer. `status.cooldown` reports the highest backoff among apps.
+app's cooldown doubles per revert (capped at 16x). CPU and memory rows
+from the same resize share a timestamp and count as one revert. A
+successful resize on that app resets its multiplier. Other apps on the
+policy keep their own timer. `status.cooldown` reports the highest
+backoff among apps.
 
 | Consecutive reverts | Effective cooldown |
 |---------------------|-------------------|

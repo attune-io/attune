@@ -1784,19 +1784,33 @@ func consecutiveReverts(history []attunev1alpha1.ResizeHistoryEntry) int {
 	return consecutiveRevertsForWorkload(history, "")
 }
 
-// consecutiveRevertsForWorkload counts trailing Reverted rows for one
+// consecutiveRevertsForWorkload counts trailing revert cycles for one
 // workload, skipping other apps. Empty workload uses the whole history.
+// CPU and memory rows from one resize share a timestamp and count once.
+// A zero timestamp stays one row, matching history fixtures that omit it.
 func consecutiveRevertsForWorkload(history []attunev1alpha1.ResizeHistoryEntry, workload string) int {
 	count := 0
+	var cycleWorkload, cycleContainer string
+	var cycleTS time.Time
+	haveCycle := false
 	for i := len(history) - 1; i >= 0; i-- {
-		if workload != "" && history[i].Workload != workload {
+		h := history[i]
+		if workload != "" && h.Workload != workload {
 			continue
 		}
-		if history[i].Result == attunev1alpha1.ResizeResultReverted {
-			count++
+		if h.Result != attunev1alpha1.ResizeResultReverted {
+			break
+		}
+		if haveCycle && !h.Timestamp.IsZero() &&
+			h.Workload == cycleWorkload && h.Container == cycleContainer &&
+			h.Timestamp.Time.Equal(cycleTS) {
 			continue
 		}
-		break
+		count++
+		cycleWorkload = h.Workload
+		cycleContainer = h.Container
+		cycleTS = h.Timestamp.Time
+		haveCycle = true
 	}
 	return count
 }
