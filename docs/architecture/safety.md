@@ -51,7 +51,10 @@ if cs.LastTerminationState.Terminated.Reason == "OOMKilled" &&
 ```
 
 The container was killed by the OOM killer after the resize. This indicates
-the new memory allocation is too low.
+the new memory allocation is too low. An OOM whose `FinishedAt` is more
+than 2s before the resize is ignored. A missing `FinishedAt` on the current
+termination still reverts. A missing `FinishedAt` on the previous termination
+reverts only when the restart count increased after the resize.
 
 **Mitigation**: increase `memory.overhead` or raise `memory.minAllowed`.
 
