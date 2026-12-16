@@ -407,6 +407,20 @@ func firstOneShotNeeding(pods []corev1.Pod, rec attunev1alpha1.WorkloadRecommend
 	return r.firstOneShotPodNeedingResize(context.Background(), newTestPolicy("test-policy", "default"), pods, rec, nil)
 }
 
+func TestSelectCanaryPods_KeepsRecordedPodWhenListOrderChanges(t *testing.T) {
+	pods := []corev1.Pod{
+		makeCanaryPod("pod-b", true, false),
+		makeCanaryPod("pod-a", true, false),
+	}
+	got := selectCanaryPods(pods, 50, []string{"pod-b"})
+	require.Len(t, got, 1)
+	assert.Equal(t, "pod-b", got[0].Name, "recorded canary pod stays selected")
+
+	fresh := selectCanaryPods(pods, 50, nil)
+	require.Len(t, fresh, 1)
+	assert.Equal(t, "pod-a", fresh[0].Name, "first wave is the lowest pod name")
+}
+
 func TestSelectPodsForResize_Canary_10PercentOf20(t *testing.T) {
 	pods := makeRunningPods(20)
 	selected := selectPodsForResize(pods, attunev1alpha1.UpdateTypeCanary, 10)
