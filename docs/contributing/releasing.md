@@ -39,7 +39,7 @@ window:
 
 ```bash
 gh workflow run "E2E Nightly" --repo attune-io/attune
-# Monitor: Actions → E2E Nightly → all E2E (K8s v1.32..v1.37) + Fuzz + Nightly Results
+# Monitor: Actions → E2E Nightly → required E2E (K8s v1.32..v1.37) + experimental v1.38 + Fuzz + Nightly Results
 ```
 
 3. Do not ship until the required K8s matrix cells (1.32–1.37) and Fuzz

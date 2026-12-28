@@ -19,6 +19,7 @@ on:
           - v1.35
           - v1.36
           - v1.37
+          - v1.38
       suite:
         description: Test suite to run
         required: true
@@ -79,17 +80,17 @@ jobs:
     needs: prepare-matrix
     runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 75
-    # Every current cell, including 1.37, sets experimental to false, so a
-    # red cell fails the scheduled nightly. Keep this expression for a
-    # future prerelease minor: schedule stays green, a targeted dispatch
-    # still fails.
+    # 1.32-1.37 set experimental to false, so a red required cell fails
+    # the scheduled nightly. 1.38 is the k3s release candidate and sets
+    # experimental to true: the schedule stays green, a targeted dispatch
+    # of v1.38 still fails. Do not broaden this expression.
     continue-on-error: ${{ matrix.experimental && github.event_name == 'schedule' }}
     env:
       SELECTED_SUITE: ${{ needs.prepare-matrix.outputs.suite }}
       CLUSTER_NAME: e2e-${{ matrix.k8s-version }}-${{ github.run_id }}-${{ github.run_attempt }}
       KUBECONFIG: ${{ github.workspace }}/.kubeconfig-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.k8s-version }}-${{ needs.prepare-matrix.outputs.suite }}
     strategy:
-      max-parallel: 6
+      max-parallel: 7
       fail-fast: false
       matrix: ${{ fromJSON(needs.prepare-matrix.outputs.matrix) }}
     steps:

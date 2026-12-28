@@ -1091,7 +1091,7 @@ Eventually(func(g Gomega) {
 | 9 | Insufficient data | Policy reports InsufficientData condition |
 | 10 | Upgrade operator version | CRDs migrated, no downtime |
 
-**Test cluster**: CI uses k3d, not Kind. The push/PR E2E job runs a single K3S version (`v1.37.3-k3s1`), and `e2e-nightly.yaml` runs Kubernetes `v1.32`–`v1.37` as required cells. 1.32 stays so the alpha `InPlacePodVerticalScaling` feature-gate path keeps running. 1.38 is added when k3s or kindest/node publishes an image. Prometheus is installed in-cluster from the Helm chart and cert-manager is bootstrapped before the operator tests run.
+**Test cluster**: CI uses k3d, not Kind. The push/PR E2E job runs a single K3S version (`v1.37.3-k3s1`), and `e2e-nightly.yaml` runs Kubernetes `v1.32`–`v1.37` as required cells plus experimental `v1.38` on `rancher/k3s:v1.38.0-rc3-k3s1`. 1.32 stays so the alpha `InPlacePodVerticalScaling` feature-gate path keeps running. Promote 1.38 after `v1.38.0+k3s1` is a stable k3s release and that nightly cell is green. Prometheus is installed in-cluster from the Helm chart and cert-manager is bootstrapped before the operator tests run.
 
 ### 9.5 Fuzz Tests
 
@@ -1228,7 +1228,7 @@ Jobs:
 ```
 Jobs:
   prepare-matrix:
-    - Expands the selected Kubernetes version input (`v1.32`–`v1.37`, or all)
+    - Expands the selected Kubernetes version input (`v1.32`–`v1.38`, or all)
     - Selects the requested suite (`chainsaw`, `go-e2e`, or all)
 
   test-e2e:
@@ -1240,9 +1240,9 @@ Jobs:
     - Fails when prepare-matrix, E2E, or fuzz fails, or when one of those
       jobs is cancelled or skipped while another succeeded. A fully
       cancelled run does not fail Nightly Results and does not change
-      the open failure issue. Every current cell is required, including
-      1.37, so a red 1.37 cell fails Nightly Results. continue-on-error
-      applies only when a future cell sets experimental and the run is
+      the open failure issue. Required cells are 1.32–1.37, so a red
+      required cell fails Nightly Results. The 1.38 cell is experimental.
+      continue-on-error applies only when that cell fails and the run is
       the schedule.
     - On schedule, a red run opens or updates an assigned issue labeled
       e2e-nightly-failure and ready. The assignee is the
