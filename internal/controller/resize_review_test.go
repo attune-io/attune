@@ -131,7 +131,8 @@ func reviewEntry(t *testing.T, pod *corev1.Pod, original, target string) resizeC
 func reviewConfirmReconciler(t *testing.T, policy *attunev1alpha1.AttunePolicy, pod *corev1.Pod, extra ...runtime.Object) (*AttunePolicyReconciler, *kubefake.Clientset) {
 	t.Helper()
 	objs := []client.Object{policy, preemptionDeploy(), pod}
-	csObjs := []runtime.Object{pod.DeepCopy()}
+	csObjs := make([]runtime.Object, 0, 1+len(extra))
+	csObjs = append(csObjs, pod.DeepCopy())
 	for _, o := range extra {
 		csObjs = append(csObjs, o)
 		if co, ok := o.(client.Object); ok {
@@ -708,7 +709,7 @@ func (c mirrorBaselinePatchClient) Patch(ctx context.Context, obj client.Object,
 	}
 	live, err := c.cs.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
 	if err != nil {
-		return nil
+		return err
 	}
 	if live.Annotations == nil {
 		live.Annotations = map[string]string{}

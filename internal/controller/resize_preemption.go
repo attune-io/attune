@@ -848,7 +848,6 @@ func (r *AttunePolicyReconciler) revertUnconfirmedGrow(ctx context.Context, entr
 	if err != nil {
 		return false, false, err
 	}
-	wrote = true
 	fresh, getErr := r.Clientset.CoreV1().Pods(entry.Namespace).Get(ctx, entry.Name, metav1.GetOptions{})
 	if getErr != nil {
 		return false, true, getErr
@@ -890,12 +889,15 @@ func (r *AttunePolicyReconciler) finishPreemptionEnvelope(ctx context.Context, e
 	if errors.Is(err, errConfirmDrop) {
 		return false, false, errConfirmDrop
 	}
-	if errors.Is(err, errPreemptionNoWrite) || err != nil {
+	if errors.Is(err, errPreemptionNoWrite) {
 		return false, false, nil
+	}
+	if err != nil {
+		return false, false, err
 	}
 	fresh, getErr := r.Clientset.CoreV1().Pods(entry.Namespace).Get(ctx, entry.Name, metav1.GetOptions{})
 	if getErr != nil {
-		return false, wrote, nil
+		return false, wrote, getErr
 	}
 	if fresh.UID != entry.UID {
 		return false, wrote, errConfirmDrop

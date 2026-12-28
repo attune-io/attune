@@ -100,10 +100,7 @@ func (r *AttunePolicyReconciler) shrinkOneEnvelope(ctx context.Context, policy *
 		return false
 	}
 	if resize.ResizeApplyOutstanding(fresh) {
-		if resize.ShrinkEnvelope(fresh, baselineOrLive(fresh), requestsOnlyCPU, requestsOnlyMem) != nil {
-			return true
-		}
-		return false
+		return resize.ShrinkEnvelope(fresh, baselineOrLive(fresh), requestsOnlyCPU, requestsOnlyMem) != nil
 	}
 	if fresh.Annotations[resize.AnnotationEnvelopeBaseline] == "" {
 		r.backfillEnvelopeAnnotations(ctx, fresh)
@@ -139,7 +136,10 @@ func (r *AttunePolicyReconciler) shrinkOneEnvelope(ctx context.Context, policy *
 			return getErr
 		}
 		base, parseErr := resize.ParseEnvelopeBaseline(live.Annotations)
-		if parseErr != nil || base == nil {
+		if parseErr != nil {
+			return parseErr
+		}
+		if base == nil {
 			shrunk = nil
 			return nil
 		}
