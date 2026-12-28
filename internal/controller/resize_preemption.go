@@ -191,7 +191,9 @@ func confirmBlocks(ctx context.Context, r *AttunePolicyReconciler, policy *attun
 	}
 	entries, ok := loadConfirmEntries(ctx, r, policy)
 	if !ok {
-		return false
+		// The same rule as shrink: an unreadable record must not start
+		// UpdateResize. The Deferred entry may still be on the API.
+		return true
 	}
 	for _, e := range entries {
 		if e.Namespace == pod.Namespace && e.Name == pod.Name {
@@ -442,15 +444,14 @@ func (r *AttunePolicyReconciler) reconcileResizeConfirm(
 			continue
 		}
 		if !requestAboveOriginal(fresh, entry) {
-			dropped, updated, finErr := r.finishPreemptionEnvelope(ctx, entry)
+			dropped, _, finErr := r.finishPreemptionEnvelope(ctx, entry)
 			if errors.Is(finErr, errConfirmDrop) {
 				continue
 			}
-			// A retry after the container is already back at the original,
-			// with the envelope already in place, still owes the Reverted
-			// row. An envelope-only write, or a request below the original,
-			// does not invent that row.
-			if dropped && !updated && containerAtOriginal(fresh, entry) {
+			// The container is back at the original. Queue the Reverted row
+			// even when this pass is the UpdateResize that fixes the
+			// envelope. A request below the original does not match.
+			if dropped && containerAtOriginal(fresh, entry) {
 				r.queueRevertHistory(policy, entry, &history, liveHist, &revertAfter)
 			}
 			if dropped {
@@ -673,11 +674,12 @@ func confirmTrackingPresent(pod *corev1.Pod, container string, resizedAt time.Ti
 }
 
 // baselineReadyToDrop reports whether a settled mismatch can leave the
-// confirm set. An existing baseline that parses CPU and memory is enough:
-// it is not rewritten, and it does not have to equal PreRaise. A missing
-// marker is stamped with the pre-raise CPU and memory. That drop waits
-// until a clientset Get shows those quantities. A patch error or a nil
-// pre-raise keeps the entry. Hugepages are not compared.
+// confirm set. An existing marker is enough when at least one of CPU or
+// memory parses. It is not rewritten, and it does not have to equal
+// PreRaise. A missing marker is stamped from PreRaise. That drop waits
+// until a clientset Get shows the CPU and memory quantities PreRaise had.
+// A patch error, an unparsable marker, or a nil pre-raise with no marker
+// keeps the entry. Hugepages are not compared.
 func (r *AttunePolicyReconciler) baselineReadyToDrop(ctx context.Context, pod *corev1.Pod, entry resizeConfirmEntry) bool {
 	if r == nil || r.Clientset == nil || pod == nil || pod.Name == "" {
 		return false
@@ -686,7 +688,9 @@ func (r *AttunePolicyReconciler) baselineReadyToDrop(ctx context.Context, pod *c
 	if err != nil || fresh == nil {
 		return false
 	}
-	if _, ok := parsedBaselineCPUMemory(fresh); ok {
+	// An existing marker that parses at least one of CPU or memory is enough.
+	// Do not rewrite it, and do not require the other resource.
+	if baselineResourcesReady(fresh, nil) {
 		return true
 	}
 	if fresh.Annotations[resize.AnnotationEnvelopeBaseline] != "" || entry.PreRaise == nil {
@@ -704,37 +708,44 @@ func (r *AttunePolicyReconciler) baselineReadyToDrop(ctx context.Context, pod *c
 	if err != nil || seen == nil {
 		return false
 	}
-	return stampedCPUMemoryVisible(seen, entry.PreRaise)
+	return baselineResourcesReady(seen, entry.PreRaise)
 }
 
-// parsedBaselineCPUMemory is true when the marker is set and both CPU and
-// memory requests parse. Other resources, including hugepages, are ignored.
-func parsedBaselineCPUMemory(pod *corev1.Pod) (*corev1.ResourceRequirements, bool) {
+// baselineResourcesReady reports whether a baseline marker can release a
+// confirm entry. It is ready when at least one of CPU or memory is present
+// and every present CPU or memory quantity parses. pre, when set, also
+// requires the marker to show each CPU or memory quantity pre has. Keys pre
+// does not have, including hugepages, are ignored.
+func baselineResourcesReady(pod *corev1.Pod, pre *corev1.ResourceRequirements) bool {
 	if pod == nil || pod.Annotations[resize.AnnotationEnvelopeBaseline] == "" {
-		return nil, false
+		return false
 	}
 	got, err := resize.ParseEnvelopeBaseline(pod.Annotations)
-	if err != nil || got == nil {
-		return nil, false
-	}
-	if _, ok := got.Requests[corev1.ResourceCPU]; !ok {
-		return nil, false
-	}
-	if _, ok := got.Requests[corev1.ResourceMemory]; !ok {
-		return nil, false
-	}
-	return got, true
-}
-
-func stampedCPUMemoryVisible(pod *corev1.Pod, pre *corev1.ResourceRequirements) bool {
-	got, ok := parsedBaselineCPUMemory(pod)
-	if !ok || pre == nil {
+	if err != nil || got == nil || !hasCPUOrMemory(got) {
 		return false
+	}
+	if pre == nil {
+		return true
 	}
 	return qtyEqualIfSet(got.Requests, pre.Requests, corev1.ResourceCPU) &&
 		qtyEqualIfSet(got.Requests, pre.Requests, corev1.ResourceMemory) &&
 		qtyEqualIfSet(got.Limits, pre.Limits, corev1.ResourceCPU) &&
 		qtyEqualIfSet(got.Limits, pre.Limits, corev1.ResourceMemory)
+}
+
+func hasCPUOrMemory(req *corev1.ResourceRequirements) bool {
+	if req == nil {
+		return false
+	}
+	for _, res := range []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory} {
+		if _, ok := req.Requests[res]; ok {
+			return true
+		}
+		if _, ok := req.Limits[res]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 func qtyEqualIfSet(got, want corev1.ResourceList, res corev1.ResourceName) bool {
