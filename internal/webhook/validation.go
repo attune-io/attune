@@ -76,14 +76,35 @@ const sloNonPrometheusWarning = "sloGuardrails are not evaluated for a Datadog o
 
 const allowResizePreemptionWarning = "allowResizePreemption is true: a Deferred request increase can evict lower-priority pods on the same node"
 
-// allowResizePreemptionAdmissionWarning fires when this object sets true.
-// Nil stays false after built-in defaults, so it does not warn and does not
-// list AttuneDefaults. A cluster opt-in warns on the AttuneDefaults object.
-func allowResizePreemptionAdmissionWarning(_ context.Context, _ *AttunePolicyValidator, policy *attunev1alpha1.AttunePolicy) string {
-	if policy == nil || !pkgdefaults.AllowResizePreemption(policy.Spec.UpdateStrategy) {
+// allowResizePreemptionAdmissionWarning fires when the effective value is
+// true. An explicit true on the policy does not list defaults. A nil field
+// merges AttuneDefaults the same way the controller does. An explicit false
+// does not warn. The defaults object warns on its own admission.
+func allowResizePreemptionAdmissionWarning(ctx context.Context, v *AttunePolicyValidator, policy *attunev1alpha1.AttunePolicy) string {
+	if policy == nil {
 		return ""
 	}
-	return allowResizePreemptionWarning
+	if pkgdefaults.AllowResizePreemption(policy.Spec.UpdateStrategy) {
+		return allowResizePreemptionWarning
+	}
+	if policy.Spec.UpdateStrategy != nil && policy.Spec.UpdateStrategy.AllowResizePreemption != nil {
+		return ""
+	}
+	if v == nil {
+		return ""
+	}
+	reader := v.defaultsReader()
+	if reader == nil {
+		return ""
+	}
+	merged, err := combinedDefaults(ctx, reader, policy.Namespace)
+	if err != nil || merged == nil {
+		return ""
+	}
+	if pkgdefaults.AllowResizePreemption(merged.Spec.UpdateStrategy) {
+		return allowResizePreemptionWarning
+	}
+	return ""
 }
 
 func nonPrometheusSLOWarning(ms *attunev1alpha1.MetricsSource, guardrails []attunev1alpha1.SLOGuardrail) admission.Warnings {

@@ -182,7 +182,11 @@ func inPlacePodLevelResources(ctx context.Context, nodes NodeLister, caps *Capab
 		log.V(1).Info("node list failed; InPlacePodLevelResources from GitVersion", "error", err)
 		return k8sAtLeast(caps.Major, caps.Minor, 36)
 	}
-	return inPlaceFromDeclaredFeatures(list, caps.Major, caps.Minor)
+	on, reason := inPlaceFromDeclaredFeatures(list, caps.Major, caps.Minor)
+	if on && reason == "ga-omission" {
+		log.V(1).Info("in-place pod-level resources enabled", "inPlacePodLevelResources", true, "reason", "ga-omission")
+	}
+	return on
 }
 
 // inPlaceFromDeclaredFeatures is the three-way probe:
@@ -198,9 +202,9 @@ func inPlacePodLevelResources(ctx context.Context, nodes NodeLister, caps *Capab
 // Case 3 does not cover a dropped name on a non-empty list. After GA,
 // kubelets drop this name and keep listing other features. That path
 // is case 2.
-func inPlaceFromDeclaredFeatures(list *corev1.NodeList, major, minor uint) bool {
+func inPlaceFromDeclaredFeatures(list *corev1.NodeList, major, minor uint) (bool, string) {
 	if list == nil {
-		return k8sAtLeast(major, minor, 36)
+		return k8sAtLeast(major, minor, 36), ""
 	}
 	seenName := false
 	seenNonEmptyOmit := false
@@ -220,23 +224,23 @@ func inPlaceFromDeclaredFeatures(list *corev1.NodeList, major, minor uint) bool 
 		seenNonEmptyOmit = true
 	}
 	if seenName {
-		return true
+		return true, ""
 	}
 	if seenNonEmptyOmit {
 		// Before GA the gate can be off. Omission is off.
 		if !k8sAtLeast(major, minor, 38) {
-			return false
+			return false, ""
 		}
 		// Control plane is GA and the gate is locked on for Linux.
 		// Omission is "dropped name", not "gate off", only when every
 		// Ready node that omitted the name is a 1.38+ kubelet and at
 		// least one of those nodes is not Windows.
 		if omitNodePredatesGA(list) || !omitNodeHasNonWindows(list) {
-			return false
+			return false, ""
 		}
-		return true
+		return true, "ga-omission"
 	}
-	return k8sAtLeast(major, minor, 36)
+	return k8sAtLeast(major, minor, 36), ""
 }
 
 // omitNodePredatesGA is true when any Ready node with a non-empty list

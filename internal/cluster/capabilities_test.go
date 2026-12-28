@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -210,7 +211,8 @@ func TestInPlaceFromDeclaredFeatures(t *testing.T) {
 			if !tt.nilList {
 				list = &corev1.NodeList{Items: tt.nodes}
 			}
-			assert.Equal(t, tt.want, inPlaceFromDeclaredFeatures(list, tt.major, tt.minor))
+			got, _ := inPlaceFromDeclaredFeatures(list, tt.major, tt.minor)
+			assert.Equal(t, tt.want, got)
 		})
 	}
 }
@@ -321,4 +323,41 @@ func TestDiscover_DeclaredFeatureNameOn(t *testing.T) {
 	caps, err := Discover(context.Background(), fd, cs.CoreV1().Nodes())
 	require.NoError(t, err)
 	assert.True(t, caps.InPlacePodLevelResources)
+}
+
+func TestInPlacePodLevelResourcesLogsGAOmission(t *testing.T) {
+	t.Parallel()
+	ready := func(name string, feats []string, kubelet string) *corev1.Node {
+		return &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Status: corev1.NodeStatus{
+				Conditions: []corev1.NodeCondition{{
+					Type:   corev1.NodeReady,
+					Status: corev1.ConditionTrue,
+				}},
+				DeclaredFeatures: feats,
+				NodeInfo:         corev1.NodeSystemInfo{KubeletVersion: kubelet, OperatingSystem: "linux"},
+			},
+		}
+	}
+	var lines []string
+	logger := funcr.New(func(_, args string) {
+		lines = append(lines, args)
+	}, funcr.Options{Verbosity: 1})
+	caps := &Capabilities{Major: 1, Minor: 38}
+
+	omit := fake.NewSimpleClientset(ready("n1", []string{"OtherFeature"}, "v1.38.0"))
+	assert.True(t, inPlacePodLevelResources(context.Background(), omit.CoreV1().Nodes(), caps, logger))
+	require.NotEmpty(t, lines)
+	assert.Contains(t, lines[0], "ga-omission")
+
+	lines = nil
+	named := fake.NewSimpleClientset(ready("n1", []string{FeatureInPlacePodLevelResources}, "v1.38.0"))
+	assert.True(t, inPlacePodLevelResources(context.Background(), named.CoreV1().Nodes(), caps, logger))
+	assert.Empty(t, lines)
+
+	lines = nil
+	empty := fake.NewSimpleClientset(ready("n1", nil, "v1.38.0"))
+	assert.True(t, inPlacePodLevelResources(context.Background(), empty.CoreV1().Nodes(), caps, logger))
+	assert.Empty(t, lines)
 }
