@@ -507,7 +507,7 @@ directory. When referencing files elsewhere in the repo (e.g., `charts/`,
 - Use `kubefake.NewSimpleClientset()` to test resize operations
 - Use `fake.NewClientBuilder()` for controller-runtime client mocking
 - Integration tests use envtest (build tag: `integration`)
-- E2E tests use Chainsaw v0.2.15 on k3d or Kind clusters (K8s 1.32–1.37 required nightly; PR CI is newest required k3s)
+- E2E tests use Chainsaw v0.2.15 on k3d or Kind clusters (K8s 1.32–1.37 required nightly, plus experimental 1.38 on the k3s release candidate; PR CI is newest required k3s)
 - E2E tests that modify CRs mid-test must use a refetch/retry loop to handle
   optimistic concurrency conflicts (the operator reconciles the same object
   concurrently, causing `the object has been modified` errors on update)
@@ -610,10 +610,11 @@ directory. When referencing files elsewhere in the repo (e.g., `charts/`,
 - Fuzz tests: `scripts/run-fuzz.sh` (30s per target via `FUZZTIME`; coverage-guided).
   Retries once only on pure `context deadline exceeded` flakes (golang/go#75804);
   never retries real crashes/asserts. Classifier tests: `scripts/test_run_fuzz.sh`
-- E2E Nightly runs the K8s version matrix (1.32–1.37 required) in
-  parallel (max-parallel: 6); each version creates a fresh k3d cluster.
-  1.32 stays for the alpha `/resize` feature-gate path. Add 1.38 when
-  k3s or kindest/node ships an image.
+- E2E Nightly runs the K8s version matrix (1.32–1.37 required, plus
+  experimental 1.38 on `rancher/k3s:v1.38.0-rc3-k3s1`) in parallel
+  (max-parallel: 7); each version creates a fresh k3d cluster.
+  1.32 stays for the alpha `/resize` feature-gate path. Promote 1.38
+  after `v1.38.0+k3s1` is a stable k3s release and that cell is green.
 - Main CI runs are not canceled. A new push to an open pull request
   cancels that pull request's in-progress CI run.
 

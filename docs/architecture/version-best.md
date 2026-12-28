@@ -44,7 +44,7 @@ This works for one flag. It will not work for pod-level envelopes, HPA `ScaledTo
 1. **1.36 default-on Beta can break existing policies.** Pod-level `spec.resources` (KEP-2837) exists from 1.34. In-place resize of that envelope (`InPlacePodLevelResourcesVerticalScaling`) is Beta and **default on** in 1.36. When `InPlacePodLevelResources` is on and the live pod already has `spec.resources`, `ResizePod` raises that envelope in the same `UpdateResize` as the container change. When the field exists but in-place resize of it is off, an increase that would exceed the envelope is skipped. Attune does not invent an envelope on a pod that does not have one.
 2. **HPA `minReplicas: 0` is default on in 1.37.** `replicas: 0` used to mean "human turned this off." After KEP-2021, HPA records `status.conditions[type=ScaledToZero]=True` when **it** drove the workload to zero. Last-replica eviction, conflict, and CREATE must treat those as different states. Today `CheckHPAConflict` matches any HPA on the same `scaleTargetRef` and says nothing about metrics class or replica count. `StripHPAFields` **deletes `status.conditions`**, so the informer cache cannot see `ScaledToZero` even if we start reading it.
 3. **cgroup v1 is a hard stop for in-place resize**, and on 1.37+ kubelet will not join a cgroup v1 node unless `failCgroupV1=false`. Doctor runs on the kubectl workstation. It cannot `stat /sys/fs/cgroup`. There is no cgroup field on `Node.Status.NodeInfo`.
-4. **Product code still has one version flag.** The CI matrix (`hack/e2e-nightly-matrix.sh`) requires 1.32–1.37. PR E2E, Makefile, and `hack/demo.sh` pin `rancher/k3s:v1.37.3-k3s1`. The remaining product work is capabilities, doctor, HPA idle, and envelope apply.
+4. **Product code still has one version flag.** The CI matrix (`hack/e2e-nightly-matrix.sh`) requires 1.32–1.37 and adds experimental 1.38 on the k3s release candidate. PR E2E, Makefile, and `hack/demo.sh` pin `rancher/k3s:v1.37.3-k3s1`. The remaining product work is capabilities, doctor, HPA idle, and envelope apply.
 
 ### Competitive context (internal)
 
@@ -84,7 +84,7 @@ VPA 1.6 has InPlaceOrRecreate GA. VPA 1.7 has in-place-only and CPU startup boos
 4. **CREATE webhook must not look at owner `replicas`.** A scale-up from zero creates a pod while the owner may still read as 0. Skipping CREATE on `replicas==0` would miss the first scale-up pod. Controller apply skips idle workloads; webhook sizes every CREATE that matches a policy.
 5. **Keep HPA `status.conditions` in the informer cache.** `transform.StripHPAFields` currently nils `Status.Conditions`. That must change before ScaledToZero can work.
 6. **cgroup doctor is WARN-first, never a false FAIL.** No Node field reports runtime cgroup version. NFD `kernel.config.CGROUP_V2` is compile-time, not runtime. Inconclusive is `WARN` + "could not determine." Most clusters will always WARN.
-7. **Nightly required set is 1.32–1.37 on k3s.** k3s `v1.37.0+k3s1` (2026-09-14) and `v1.37.3+k3s1` (2026-12-02) are stable releases (`isPrerelease: false`). The 1.37 cell is `experimental: false` on `v1.37.3-k3s1`. `continue-on-error` stays `matrix.experimental && github.event_name == 'schedule'` so a future experimental minor can be scheduled without failing Nightly Results, while a targeted dispatch of that minor still fails the run. Do not broaden that expression. PR CI is `rancher/k3s:v1.37.3-k3s1`. `max-parallel` is 6, one slot per required cell.
+7. **Nightly required set is 1.32–1.37 on k3s.** k3s `v1.37.0+k3s1` (2026-09-14) and `v1.37.3+k3s1` (2026-12-02) are stable releases (`isPrerelease: false`). The 1.37 cell is `experimental: false` on `v1.37.3-k3s1`. 1.38 is an extra experimental cell on `v1.38.0-rc3-k3s1` (`v1.38.0-rc3+k3s1` is a prerelease, checked 2026-12-28). `continue-on-error` stays `matrix.experimental && github.event_name == 'schedule'` so that scheduled cell does not fail Nightly Results, while a targeted dispatch of v1.38 still fails the run. Do not broaden that expression. PR CI is `rancher/k3s:v1.37.3-k3s1`. `max-parallel` is 7, one slot per required cell plus the experimental cell.
 8. **Rename Attune's no-op Event from `ResizeDeferred` to `ResizeUnchanged` in its own PR**, not inside the envelope PR. Kubelet 1.36 emits `ResizeDeferred` for node-out-of-room. Those must not share a reason.
 9. **Do not implement alpha preemption or emptyDir memory resize in product code.** `Capabilities` grows boolean hooks that stay false until the feature is Beta and we have E2E.
 10. **RequestsOnly must not silently lift a Burstable envelope limit.** If raising requests would require raising envelope limits and the pod is not Guaranteed, skip the increase (`envelope_constraint`). Always raise limits when the alternative is flipping Guaranteed to Burstable.
@@ -103,7 +103,7 @@ Upstream support (for context; Attune still tests 1.32+):
 | 1.35 | Supported. Latest patch 1.35.12 (EOL 2027-02-28) | Required nightly. Pin `v1.35.11-k3s1` |
 | 1.36 | Supported. Latest patch 1.36.8 (EOL 2027-06-28) | Required nightly. First minor with default-on pod-level in-place resize. Pin `v1.36.7-k3s1` |
 | 1.37 | Supported. Latest patch 1.37.4 (EOL 2027-10-28) | Required nightly and PR E2E. Pin `v1.37.3-k3s1`. Stable k3s release |
-| 1.38 | Not released. Target 2026-12-16 (`v1.38.0-rc.0` exists) | Omitted. No k3s or kind image |
+| 1.38 | Released 2026-12-16. Latest 1.38.0 (EOL 2028-02-28) | Experimental nightly on the k3s release candidate. Client libraries stay on 0.37 until controller-runtime v0.26 is tagged |
 
 ### Images (live check, 2026-12-09)
 
@@ -112,13 +112,13 @@ Upstream support (for context; Attune still tests 1.32+):
 | k3s 1.35 | `rancher/k3s:v1.35.11-k3s1` | Required nightly. Docker Hub tag pushed 2026-12-02 |
 | k3s 1.36 | `rancher/k3s:v1.36.7-k3s1` | Required nightly. Docker Hub tag pushed 2026-12-02 |
 | k3s 1.37 | `rancher/k3s:v1.37.3-k3s1` | Required nightly, PR E2E, Makefile, and `hack/demo.sh`. GitHub `v1.37.3+k3s1` is not a prerelease |
-| k3s 1.38 | none | Milestone `v1.38.0+k3s1` due 2026-12-16. No Docker tag |
+| k3s 1.38 | `rancher/k3s:v1.38.0-rc3-k3s1` | Experimental nightly only. GitHub `v1.38.0-rc3+k3s1` is a prerelease (2026-12-21). No stable `v1.38.0+k3s1` yet |
 | kind 1.35 | `kindest/node:v1.35.8` | Usable. Nightly stays on k3s |
 | kind 1.36 | `kindest/node:v1.36.4` | Usable. Nightly stays on k3s |
 | kind 1.37 | `kindest/node:v1.37.0` | Newest published kind image. `Makefile` `KIND_NODE_IMAGE` |
 | kind 1.38 | none | No tag |
 
-**Matrix.** Required `all` is 1.32–1.37. No cell is experimental. Add 1.38 when k3s or kind ships an image. Start that cell experimental if the GitHub release is still a prerelease.
+**Matrix.** Required cells are 1.32–1.37. `all` also includes experimental 1.38 on the k3s release candidate. Promote 1.38 only after `gh release view v1.38.0+k3s1 --repo k3s-io/k3s` reports `isPrerelease: false` and that nightly cell is green.
 
 ### Platform features that matter
 
@@ -670,7 +670,7 @@ func runDoctor(...) int {
 
 ### Current state
 
-Pins and dispatch options live in `hack/e2e-nightly-matrix.sh` (classifier: `scripts/test_e2e_nightly_matrix.sh`). `e2e-nightly.yaml` offers `v1.32` through `v1.37` on `workflow_dispatch`.
+Pins and dispatch options live in `hack/e2e-nightly-matrix.sh` (classifier: `scripts/test_e2e_nightly_matrix.sh`). `e2e-nightly.yaml` offers `v1.32` through `v1.38` on `workflow_dispatch`. `all` runs the required cells and the experimental 1.38 cell.
 
 | `k8s-version` | Image (in tree now) | Role |
 |---------------|---------------------|------|
@@ -680,6 +680,7 @@ Pins and dispatch options live in `hack/e2e-nightly-matrix.sh` (classifier: `scr
 | v1.35 | `v1.35.11-k3s1` | Required |
 | v1.36 | `v1.36.7-k3s1` | Required. Envelope in-place + containerd v2 |
 | v1.37 | `v1.37.3-k3s1` | Required. Also PR E2E. Stable k3s release |
+| v1.38 | `v1.38.0-rc3-k3s1` | Experimental. k3s release candidate. Scheduled failure does not fail Nightly Results |
 
 ### Experimental cells
 
@@ -688,13 +689,13 @@ Pins and dispatch options live in `hack/e2e-nightly-matrix.sh` (classifier: `scr
 continue-on-error: ${{ matrix.experimental && github.event_name == 'schedule' }}
 ```
 
-No current cell sets `experimental: true`, so a red 1.37 cell fails the scheduled nightly. Keep the expression for the next minor. Do **not** broaden this to `continue-on-error: ${{ matrix.experimental }}`. Do not add a second Nightly Results filter. A targeted `workflow_dispatch` still fails the run on test failure.
+The 1.38 cell sets `experimental: true`, so a red 1.38 cell on the schedule does not fail Nightly Results. A red 1.32–1.37 cell still does. Do **not** broaden this to `continue-on-error: ${{ matrix.experimental }}`. Do not add a second Nightly Results filter. A targeted `workflow_dispatch` of v1.38 still fails the run on test failure.
 
 The 1.37 promotion waited on `gh release view v1.37.3+k3s1 --repo k3s-io/k3s` reporting `isPrerelease: false` (checked 2026-12-09; `v1.37.0+k3s1` is stable too). Use that check before the next minor leaves experimental. Do not mix kind into the required k3d `all` matrix.
 
-### 1.38 hook
+### 1.38
 
-`hack/e2e-nightly-matrix.sh` rejects `v1.38` until an image exists. Add a `v1.38` case when k3s or kind ships one. Start it experimental if the GitHub release is still a prerelease.
+`hack/e2e-nightly-matrix.sh` includes `v1.38` on `rancher/k3s:v1.38.0-rc3-k3s1` with `experimental: true`. The operator stays compiled with `k8s.io/* v0.37.4`, so this cell is a 1.37 client talking to a 1.38 API server. Leave it experimental until `v1.38.0+k3s1` is stable and the cell is green. Then move PR CI, the Makefile, and `hack/demo.sh` together.
 
 ### PR CI and local pins
 
@@ -710,7 +711,7 @@ PR E2E stays **one** version (newest stable k3s) for latency.
 
 ### max-parallel
 
-`strategy.max-parallel` is **6**, one slot per required cell. Do not drop 1.32 to make room. When 1.38 is added, raise the cap or accept a queue of one.
+`strategy.max-parallel` is **7**: one slot per required cell plus the experimental 1.38 cell. Do not drop 1.32 to make room.
 
 Version-gated tests (memory decrease, envelope, HPA zero) use `cluster.Capabilities` / Discover the same way `TestE2E_MemoryLimitDecrease_VersionAware` already branches. Chainsaw tests that need in-place envelope should skip or assert a union of states when `InPlacePodLevelResources` is false.
 
@@ -907,12 +908,12 @@ No Helm value is required. If we need an emergency off switch later, add a manag
 | Guaranteed → Burstable by raising envelope requests only | High | Raise limits with requests when QoS is Guaranteed |
 | False FAIL on cgroup | High | Default WARN; no invented PASS labels; FAIL not used without a cited runtime signal |
 | RequestsOnly silently lifts a pod cgroup cap | High | Skip the increase unless Guaranteed; document the side effect when limits do rise |
-| Nightly wall-clock with 6 required versions | Medium | `max-parallel: 6`. Keep PR CI single-version |
+| Nightly wall-clock with 6 required versions plus experimental 1.38 | Medium | `max-parallel: 7`. Keep PR CI single-version |
 | Future experimental minor flakes | Medium | `continue-on-error` only when `matrix.experimental` is true on a schedule. Do not broaden |
 | Event rename `ResizeDeferred` → `ResizeUnchanged` | Medium | Own PR; changelog; keep docs table for both names one release |
 | Atomic `UpdateResize` rejected on some 1.36 builds | Medium | E2E; fallback to skip (same as in-place-off path) and emit `ResizeSkipped` |
 | Alpha preemption accidentally shipped | Low | Hooks stay false; no product code in this series |
-| 1.38 claimed without an image | Low | Explicit "add when k3s/kind ships" |
+| 1.38 release candidate flakes | Low | Experimental cell only. Required set and PR CI stay on stable k3s |
 
 Safety revert uses the same in-place memory-limit flag as live resize. On 1.33 the clamp stays. On 1.34 and newer a revert can restore a lower original limit. On that same `UpdateResize`, when `attune.io/original-pod-resources` is present and the snapshotted pod-level requests and limits still fit the reverted containers, `RevertPod` restores that envelope. A missing, unparsable, or too-small snapshot leaves the live envelope in place. The envelope is not replaced with the sum of container requests.
 
@@ -940,7 +941,7 @@ Safety revert uses the same in-place memory-limit flag as live resize. On 1.33 t
 - Kubernetes task: [Resize CPU and Memory Resources assigned to Pods](https://kubernetes.io/docs/tasks/configure-pod-container/resize-pod-resources/)
 - Kubernetes blog 2026-04-30: In-place pod-level resources Beta
 - Kubernetes blog 2026-09-02: HPA scale-to-zero Beta
-- k3s releases checked 2026-12-09: `v1.35.11+k3s1`, `v1.36.7+k3s1`, `v1.37.3+k3s1` (all stable). No `v1.38.0+k3s1` image yet
+- k3s releases checked 2026-12-28: stable pins unchanged. `v1.38.0-rc3+k3s1` is a prerelease and `rancher/k3s:v1.38.0-rc3-k3s1` is on Docker Hub. No stable `v1.38.0+k3s1` yet
 - kind images: `kindest/node:v1.37.0` is the newest published tag (no 1.38)
 - In-tree: `internal/resize/engine.go` (`AllowsInPlaceMemoryLimitDecrease`, `ResizePod`, `PreservesQoS`, `IsResizeDeferred`)
 - In-tree: `internal/transform/workload.go` `StripHPAFields`
@@ -978,7 +979,7 @@ Each PR is independently reviewable and mergeable. Semantic titles (`type: lower
 
 ### PR 1. Dropped (already landed)
 
-Attune PR #751 (`ci/expand-k8s-e2e-matrix`) added required 1.32–1.36 and an experimental 1.37 cell (`v1.37.0-k3s1`), plus `hack/e2e-nightly-matrix.sh` and `scripts/test_e2e_nightly_matrix.sh`. A later pin refresh promoted 1.37 to required (`v1.37.3-k3s1`) after the k3s release was stable, and bumped the 1.35 and 1.36 images. `continue-on-error` is still `matrix.experimental && github.event_name == 'schedule'`. `max-parallel` is 6.
+Attune PR #751 (`ci/expand-k8s-e2e-matrix`) added required 1.32–1.36 and an experimental 1.37 cell (`v1.37.0-k3s1`), plus `hack/e2e-nightly-matrix.sh` and `scripts/test_e2e_nightly_matrix.sh`. A later pin refresh promoted 1.37 to required (`v1.37.3-k3s1`) after the k3s release was stable, and bumped the 1.35 and 1.36 images. `continue-on-error` is still `matrix.experimental && github.event_name == 'schedule'`. `max-parallel` is 7 so the experimental 1.38 cell has its own slot.
 
 ### PR 2. Landed as #758 `feat: centralize cluster capabilities discovery`
 
