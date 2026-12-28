@@ -38,8 +38,13 @@ import (
 // MethodInPlace is the resize method for in-place pod resize.
 const MethodInPlace = "InPlace"
 
+// ResizeConfirmTimeout is the first wake after UpdateResize when a grow
+// might still be marked Deferred. The kubelet usually sets that condition
+// after the call returns.
+const ResizeConfirmTimeout = 2 * time.Second
+
 const (
-	resizeConfirmTimeout  = 2 * time.Second
+	resizeConfirmTimeout  = ResizeConfirmTimeout
 	resizeConfirmAttempts = 2
 )
 
@@ -60,6 +65,16 @@ type ResizeResult struct {
 	Method    string
 	Success   bool
 	Error     error
+	// PreResizeContainer is the container resources before this UpdateResize.
+	PreResizeContainer corev1.ResourceRequirements
+	// AppliedContainer is the container resources sent to UpdateResize.
+	AppliedContainer corev1.ResourceRequirements
+	// PreRaisePodResources is spec.resources before RaiseToCover. Nil when
+	// the pod had no envelope. The same value is set on every result.
+	PreRaisePodResources *corev1.ResourceRequirements
+	// AppliedPodResources is spec.resources after RaiseToCover, or nil when
+	// the pod has no envelope.
+	AppliedPodResources *corev1.ResourceRequirements
 }
 
 // PodResizer performs in-place pod resizes via the Kubernetes /resize subresource.
@@ -108,6 +123,7 @@ func (r *PodResizer) ResizePod(ctx context.Context, pod *corev1.Pod, container s
 	// unset. A canceled parent context still confirms on a detached Get.
 	var current, applied corev1.ResourceRequirements
 	var confirm *corev1.ResourceRequirements
+	var preRaiseEnv, appliedEnv *corev1.ResourceRequirements
 	err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		fresh, fetchErr := r.client.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
 		if fetchErr != nil {
@@ -137,10 +153,18 @@ func (r *PodResizer) ResizePod(ctx context.Context, pod *corev1.Pod, container s
 			applied = MergeResources(current, adjustedTarget)
 			updated.Spec.Containers[idx].Resources = applied
 		}
+		preRaiseEnv = nil
+		if fresh.Spec.Resources != nil {
+			preRaiseEnv = fresh.Spec.Resources.DeepCopy()
+		}
 		if r.InPlacePodLevelResources && updated.Spec.Resources != nil {
 			if raised := RaiseToCover(updated); raised != nil {
 				updated.Spec.Resources = raised
 			}
+		}
+		appliedEnv = nil
+		if updated.Spec.Resources != nil {
+			appliedEnv = updated.Spec.Resources.DeepCopy()
 		}
 
 		r.logger.V(1).Info("resizing pod", "pod", pod.Name, "namespace", pod.Namespace,
@@ -174,22 +198,30 @@ func (r *PodResizer) ResizePod(ctx context.Context, pod *corev1.Pod, container s
 
 	results := []ResizeResult{
 		{
-			PodName:   pod.Name,
-			Container: container,
-			Resource:  "cpu",
-			From:      fromCPU,
-			To:        toCPU,
-			Method:    MethodInPlace,
-			Success:   true,
+			PodName:              pod.Name,
+			Container:            container,
+			Resource:             "cpu",
+			From:                 fromCPU,
+			To:                   toCPU,
+			Method:               MethodInPlace,
+			Success:              true,
+			PreResizeContainer:   *current.DeepCopy(),
+			AppliedContainer:     *applied.DeepCopy(),
+			PreRaisePodResources: preRaiseEnv,
+			AppliedPodResources:  appliedEnv,
 		},
 		{
-			PodName:   pod.Name,
-			Container: container,
-			Resource:  "memory",
-			From:      fromMem,
-			To:        toMem,
-			Method:    MethodInPlace,
-			Success:   true,
+			PodName:              pod.Name,
+			Container:            container,
+			Resource:             "memory",
+			From:                 fromMem,
+			To:                   toMem,
+			Method:               MethodInPlace,
+			Success:              true,
+			PreResizeContainer:   *current.DeepCopy(),
+			AppliedContainer:     *applied.DeepCopy(),
+			PreRaisePodResources: preRaiseEnv,
+			AppliedPodResources:  appliedEnv,
 		},
 	}
 
@@ -444,6 +476,28 @@ func IsResizeInfeasible(pod *corev1.Pod) bool {
 // reasonDeferred is the PodResizePending reason when the kubelet has deferred
 // the resize (node cannot accept it yet; retry when capacity frees up).
 const reasonDeferred = "Deferred"
+
+// Condition and reason strings from the Kubernetes 1.38 API. They are not
+// in k8s.io/api v0.37. Refusal does not depend on the condition. It means
+// the scheduler finished an evaluation, not that the resize was applied.
+const (
+	condSchedulerEvaluationCompleted = "SchedulerEvaluationCompleted"
+	reasonDeferredPodResize          = "DeferredPodResize"
+)
+
+// SchedulerEvaluatedDeferred reports the 1.38 scheduler condition for a
+// Deferred resize. Absence does not mean the feature is off.
+func SchedulerEvaluatedDeferred(pod *corev1.Pod) bool {
+	if pod == nil {
+		return false
+	}
+	for _, cond := range pod.Status.Conditions {
+		if string(cond.Type) == condSchedulerEvaluationCompleted && cond.Reason == reasonDeferredPodResize {
+			return true
+		}
+	}
+	return false
+}
 
 // IsResizeDeferred returns true if the kubelet has deferred an in-place resize
 // (PodResizePending with reason Deferred, or legacy Status.Resize=Deferred).

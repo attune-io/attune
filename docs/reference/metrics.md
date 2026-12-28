@@ -173,6 +173,39 @@ Infeasible and `resizeMethod` is `InPlaceOnly` (no eviction fallback).
 | `namespace` | Workload namespace |
 | `workload` | Workload name |
 
+### attune_resize_preemption_refused_total
+
+Counter: Deferred request increases Attune reverted because
+`updateStrategy.allowResizePreemption` is false on a cluster where
+scheduler resize preemption is treated as on (Kubernetes 1.38 or newer).
+This does not increment `attune_pods_deferred`. The refusal clears the
+Deferred condition by putting the request back.
+
+| Label | Description |
+|-------|-------------|
+| `namespace` | Policy namespace |
+| `policy` | Policy name |
+
+```promql
+sum by (namespace, policy) (rate(attune_resize_preemption_refused_total[15m]))
+```
+
+### attune_envelope_shrunk_total
+
+Counter: pod-level CPU or memory requests lowered by a later `/resize`
+back to `max(baseline, sum of container requests)`. One increment per
+resource that decreased. A baseline backfill does not increment it.
+
+| Label | Description |
+|-------|-------------|
+| `namespace` | Policy namespace |
+| `policy` | Policy name |
+| `resource` | `cpu` or `memory` |
+
+```promql
+sum by (namespace, policy, resource) (rate(attune_envelope_shrunk_total[15m]))
+```
+
 ### attune_pods_deferred
 
 Gauge: pods currently Deferred by the kubelet for in-place resize

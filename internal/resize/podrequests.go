@@ -41,6 +41,53 @@ func PodRequestTotals(pod *corev1.Pod) (cpuMilli, memBytes int64) {
 	return reqs.Cpu().MilliValue(), reqs.Memory().Value()
 }
 
+// PodAllocatedRequestUpperBound is the max of the spec total, pod-level
+// status.allocatedResources, and container allocatedResources aggregated
+// with the scheduler max-of-inits rule. A regular init is not added on
+// top of the app containers. A missing status field keeps the spec total.
+// Callers that are not refusing preemption stay on PodRequestTotals.
+func PodAllocatedRequestUpperBound(pod *corev1.Pod) (cpuMilli, memBytes int64) {
+	cpuMilli, memBytes = PodRequestTotals(pod)
+	if pod == nil {
+		return cpuMilli, memBytes
+	}
+	if q, ok := pod.Status.AllocatedResources[corev1.ResourceCPU]; ok && q.MilliValue() > cpuMilli {
+		cpuMilli = q.MilliValue()
+	}
+	if q, ok := pod.Status.AllocatedResources[corev1.ResourceMemory]; ok && q.Value() > memBytes {
+		memBytes = q.Value()
+	}
+	cCPU, cMem := containerAllocatedUpper(pod)
+	if cCPU > cpuMilli {
+		cpuMilli = cCPU
+	}
+	if cMem > memBytes {
+		memBytes = cMem
+	}
+	return cpuMilli, memBytes
+}
+
+// containerAllocatedUpper uses AggregateContainerRequests so a finished
+// init counts as max(init, app), not init plus app. The pod-level feature
+// flag stays off so an empty pod-level allocated map does not replace the
+// container aggregate. PodAllocatedRequestUpperBound still takes the outer
+// max with spec totals and pod-level status.allocatedResources.
+func containerAllocatedUpper(pod *corev1.Pod) (cpuMilli, memBytes int64) {
+	if pod == nil {
+		return 0, 0
+	}
+	reqs := resourcehelper.AggregateContainerRequests(pod, resourcehelper.PodResourcesOptions{
+		UseStatusResources: true,
+	})
+	if q := reqs.Cpu(); q != nil {
+		cpuMilli = q.MilliValue()
+	}
+	if q := reqs.Memory(); q != nil {
+		memBytes = q.Value()
+	}
+	return cpuMilli, memBytes
+}
+
 // PodLimitTotals returns the pod's effective CPU (millicores) and memory
 // (bytes) limits, using the same init, sidecar, and overhead rules as
 // PodRequestTotals.

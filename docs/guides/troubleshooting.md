@@ -1083,7 +1083,7 @@ kubectl attune history -n <ns>
 
 | Signal | Meaning | Operator behavior |
 |--------|---------|-------------------|
-| **Deferred** | Kubelet accepted the request but cannot apply it yet (often free request capacity on the node). Pod condition `PodResizePending` reason `Deferred`. | Pod is **not eligible** for a new resize until the condition clears. **Retry**: every reconcile after eligibility returns (no extra config). Safety observation does not finish while the resize is Deferred or `PodResizeInProgress`. |
+| **Deferred** | Kubelet accepted the request but cannot apply it yet (often free request capacity on the node). Pod condition `PodResizePending` reason `Deferred`. On Kubernetes 1.38 the scheduler can evict lower-priority pods on that node to finish the grow. | Pod is **not eligible** for a new resize until the condition clears. When `updateStrategy.allowResizePreemption` is false (the default), Attune reverts an increase it just submitted instead of leaving it Deferred. The next check is about 2 seconds, including when `autoRevert` is false, and it still runs while the workload is in cooldown. History reason is `resize_preemption_refused`. Set `allowResizePreemption: true` to leave the Deferred grow in place. `preemptionPolicy: Never` and a node that sets `spec.podPreemptionPolicy.disableResizePreemption` are not reverted. A custom Bind profile must enable `DeferredPodScheduling` or the scheduler will not evaluate the resize. The 2 second wake can still lose a race to the scheduler. |
 | **Infeasible** | Kubelet cannot complete the resize in-place on this node. | With default `resizeMethod: InPlaceOnly`, skip + history `Failed`/`infeasible` + event `InfeasibleBlocked`. With `InPlaceOrRecreate`, attempt eviction fallback (PDB / last Ready replica). Infeasible does not hold the safety observation clock. |
 
 `attune.io/resize-apply-pending=true` means the original observation
@@ -1203,6 +1203,21 @@ an existing envelope limit (that limit is a user cap).
 4. For RequestsOnly plus Burstable, switch that resource to
    `controlledValues: RequestsAndLimits` if the envelope limit should
    move with the recommendation.
+
+### Envelope did not shrink after a container decrease
+
+**Symptom**: A container request went down and `spec.resources` stayed
+at the higher pod-level request.
+
+**Cause**: The baseline was just written from the live envelope, so that
+reconcile does not shrink. A pod with `ResizeApplyOutstanding` waits
+about a minute and is not shrunk while the kubelet is still applying.
+An Infeasible pod is skipped. Slack is returned only above
+`max(baseline, sum of container requests)`.
+
+On Kubernetes 1.38, a Guaranteed pod-level memory envelope (request
+equals limit) gets no swap for the pod or any container when the node
+uses `swapBehavior: LimitedSwap`. Attune does not read node swap config.
 
 ### QoS class change blocked
 

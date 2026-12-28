@@ -230,16 +230,21 @@ func ParseGitVersion(gitVersion string) (major, minor uint, ok bool)
 | `InPlacePodLevelResources` | See the three-way rule below. Empty `declaredFeatures` is **not** off. | Cannot list nodes, or every Ready node has nil/empty `declaredFeatures`: GitVersion >= 1.36. |
 | `HPAScaleToZero` | OpenAPI for `HorizontalPodAutoscalerConditionType` includes `ScaledToZero`, or GitVersion >= 1.37. **Doctor and E2E gating only.** `ClassifyWorkloadIdle` does not read this flag. | false |
 | `AllowInPlaceMemoryLimitDecrease` | GitVersion >= 1.34 only. API still advertises `/resize` on 1.33; the rejection is validation | false only when ServerVersion is unusable or GitVersion does not parse (today's behavior) |
-| Alpha hooks | always false in `Discover` | n/a |
+| `SchedulerResizePreemption` | GitVersion >= 1.38. Not a declared feature. A forced-off 1.38 gate is treated as on. A 1.37 cluster with the alpha gate forced on is treated as off. | false when ServerVersion is unusable |
+| Memory-backed volume and exclusive CPU | always false in `Discover` | n/a |
 
 **`InPlacePodLevelResources` three-way probe** (do not collapse "name absent" into off):
 
-1. Any Ready node lists `InPlacePodLevelResourcesVerticalScaling` ⇒ **true**.
-2. Any Ready node has a **non-empty** `declaredFeatures` that **omits** the name ⇒ **false** (gate off on that cluster).
-3. Every Ready node has nil or empty `declaredFeatures` ⇒ GitVersion >= 1.36 fallback. This is k3s/kind not reporting the framework, or kubelets too old for NodeDeclaredFeatures. It is **not** "gate off."
-4. Cannot list nodes ⇒ same GitVersion >= 1.36 fallback.
+1. Any Ready node lists `InPlacePodLevelResourcesVerticalScaling` ⇒ **true**. A listed name still wins beside a pre-1.38 Ready node that omits it, and beside a Windows node. There is no per-node path.
+2. Any Ready node has a **non-empty** `declaredFeatures` that **omits** the name, and no Ready node lists the name:
+   - Control plane before 1.38 ⇒ **false** (the gate can still be off). A 1.36 or 1.37 omission stays false.
+   - Control plane 1.38 or newer ⇒ **true** only when every omitting Ready node has a parseable kubelet version of 1.38 or newer and at least one of those nodes is not Windows. An unparsable or empty kubelet version counts as pre-GA and keeps the feature **false**. A Windows-only omission stays **false**. An empty `operatingSystem` counts as non-Windows.
+3. Every Ready node has nil or empty `declaredFeatures` ⇒ GitVersion >= 1.36 fallback. This is k3s/kind not reporting the framework, or kubelets too old for NodeDeclaredFeatures. It is **not** "gate off." Empty lists at 1.38 stay on through this case. Case 3 does not cover a dropped name on a non-empty list.
+4. Cannot list nodes ⇒ same GitVersion >= 1.36 fallback. A node-list error does not inspect features.
 
-After the feature GAs, kubelets **stop listing** the name and the control plane treats it as universally available (`MaxVersion`). The 1.36 helper has `MaxVersion() == nil` today (still Beta), so case 2 is correct on 1.36. When a later Kubernetes sets MaxVersion, empty-or-omitted plus GitVersion past that version is **true**. Put that comment on the probe so implementers do not freeze "name absent ⇒ false" forever.
+After the feature GAs, kubelets drop this name and keep listing other features (`MaxVersion`). That non-empty omission is case 2, not case 3. Empty-or-omitted plus GitVersion past that GA minor is **true** only with the skew and Windows guards above. Do not freeze "name absent ⇒ false" forever, and do not treat every 1.38 omission as on.
+
+Kubernetes 1.38 also turns scheduler preemption for a Deferred in-place grow on by default. `Discover` sets `SchedulerResizePreemption` from GitVersion >= 1.38. There is no declared-feature probe for that gate. Attune reverts those grows unless `updateStrategy.allowResizePreemption` is true. Pods with `preemptionPolicy: Never`, and nodes with a non-empty `spec.podPreemptionPolicy.disableResizePreemption`, are left in place. The 2 second confirm still races the scheduler.
 
 Required unit tests: name present ⇒ true; non-empty list without the name ⇒ false; empty list + `v1.36.4` ⇒ true; empty list + `v1.35.8` ⇒ false; list error + `v1.36.4` ⇒ true.
 

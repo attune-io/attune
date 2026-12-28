@@ -43,10 +43,13 @@ type Capabilities struct {
 	// Version-locked (not discoverable).
 	AllowInPlaceMemoryLimitDecrease bool // GitVersion >= 1.34
 
-	// Hooks. Discover leaves these false until the feature is Beta + E2E.
+	// SchedulerResizePreemption is true when GitVersion is 1.38 or newer.
+	// The gate is not a declared feature. A forced-off 1.38 cluster is
+	// treated as on. A 1.37 cluster with the alpha gate forced on is off.
 	SchedulerResizePreemption bool
-	MemoryBackedVolumeResize  bool
-	ExclusiveCPUInPlace       bool
+	// Hooks. Discover leaves these false until the feature is Beta + E2E.
+	MemoryBackedVolumeResize bool
+	ExclusiveCPUInPlace      bool
 }
 
 // SafeDefaults is only for an unusable ServerVersion. All probes are

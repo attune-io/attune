@@ -361,12 +361,12 @@ func (r *AttunePolicyReconciler) restoreTemplateAfterSafetyRevert(
 	desired := map[string]corev1.ResourceRequirements{
 		record.Container: record.OriginalResources,
 	}
-	env, err := r.liveWorkloadEnvelope(ctx, workload)
+	env, _, err := r.liveWorkloadEnvelope(ctx, workload)
 	if err != nil {
 		return fmt.Errorf("reading live envelope before template restore for %s/%s: %w",
 			record.WorkloadName, record.Container, err)
 	}
-	changed, err := r.patchWorkloadTemplateResources(ctx, workload, desired, true, env)
+	changed, err := r.patchWorkloadTemplateResources(ctx, workload, desired, true, env, false)
 	if err != nil {
 		return fmt.Errorf("restoring template after safety revert for %s/%s: %w",
 			record.WorkloadName, record.Container, err)
@@ -534,13 +534,13 @@ func (r *AttunePolicyReconciler) applyTemplatePersistence(
 			continue
 		}
 
-		env, envErr := r.liveWorkloadEnvelope(ctx, w)
+		env, allowLower, envErr := r.liveWorkloadEnvelope(ctx, w)
 		if envErr != nil {
 			logger.Error(envErr, "Failed to list pods for live envelope; skipping template persistence",
 				"workload", rec.Workload)
 			continue
 		}
-		changed, err := r.patchWorkloadTemplateResources(ctx, w, desired, false, env)
+		changed, err := r.patchWorkloadTemplateResources(ctx, w, desired, false, env, allowLower)
 		if err != nil {
 			logger.Error(err, "Failed to patch workload template",
 				"workload", rec.Workload, "kind", kind)
@@ -593,6 +593,7 @@ func (r *AttunePolicyReconciler) patchWorkloadTemplateResources(
 	desired map[string]corev1.ResourceRequirements,
 	replace bool,
 	liveEnvelope *corev1.ResourceRequirements,
+	allowLower bool,
 ) (bool, error) {
 	var changed bool
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
@@ -607,7 +608,7 @@ func (r *AttunePolicyReconciler) patchWorkloadTemplateResources(
 				return err
 			}
 			original := deploy.DeepCopy()
-			if !applyResourcesToPodSpec(&deploy.Spec.Template.Spec, desired, replace, liveEnvelope) {
+			if !applyResourcesToPodSpec(&deploy.Spec.Template.Spec, desired, replace, liveEnvelope, allowLower) {
 				return nil
 			}
 			changed = true
@@ -618,7 +619,7 @@ func (r *AttunePolicyReconciler) patchWorkloadTemplateResources(
 				return err
 			}
 			original := sts.DeepCopy()
-			if !applyResourcesToPodSpec(&sts.Spec.Template.Spec, desired, replace, liveEnvelope) {
+			if !applyResourcesToPodSpec(&sts.Spec.Template.Spec, desired, replace, liveEnvelope, allowLower) {
 				return nil
 			}
 			changed = true
@@ -632,7 +633,7 @@ func (r *AttunePolicyReconciler) patchWorkloadTemplateResources(
 				return nil
 			}
 			original := ro.DeepCopy()
-			if !applyResourcesToPodSpec(&ro.Spec.Template.Spec, desired, replace, liveEnvelope) {
+			if !applyResourcesToPodSpec(&ro.Spec.Template.Spec, desired, replace, liveEnvelope, allowLower) {
 				return nil
 			}
 			changed = true
@@ -648,7 +649,7 @@ func (r *AttunePolicyReconciler) patchWorkloadTemplateResources(
 // replace=true restores CPU/memory from want (extended keys stay);
 // replace=false merges (persist). Returns true if any container was modified
 // or the pod-level envelope was raised.
-func applyResourcesToPodSpec(spec *corev1.PodSpec, desired map[string]corev1.ResourceRequirements, replace bool, liveEnvelope *corev1.ResourceRequirements) bool {
+func applyResourcesToPodSpec(spec *corev1.PodSpec, desired map[string]corev1.ResourceRequirements, replace bool, liveEnvelope *corev1.ResourceRequirements, allowLower bool) bool {
 	modified := false
 	for i := range spec.Containers {
 		c := &spec.Containers[i]
@@ -673,7 +674,7 @@ func applyResourcesToPodSpec(spec *corev1.PodSpec, desired map[string]corev1.Res
 			modified = true
 		}
 	}
-	if raiseTemplateEnvelope(spec, liveEnvelope) {
+	if raiseTemplateEnvelope(spec, liveEnvelope, allowLower && !replace) {
 		modified = true
 	}
 	return modified
@@ -684,7 +685,7 @@ func applyResourcesToPodSpec(spec *corev1.PodSpec, desired map[string]corev1.Res
 // template and the live pod have none, spec.Resources stays nil. Prefer
 // the template envelope when present; otherwise copy the live envelope
 // onto a temporary pod and reuse RaiseToCover.
-func raiseTemplateEnvelope(spec *corev1.PodSpec, live *corev1.ResourceRequirements) bool {
+func raiseTemplateEnvelope(spec *corev1.PodSpec, live *corev1.ResourceRequirements, allowLower bool) bool {
 	if spec == nil {
 		return false
 	}
@@ -701,10 +702,20 @@ func raiseTemplateEnvelope(spec *corev1.PodSpec, live *corev1.ResourceRequiremen
 	if raised == nil {
 		return false
 	}
-	if spec.Resources != nil && resourcesExactEqual(*spec.Resources, *raised) {
+	chosen := raised
+	// Follow a live envelope down only when the template already has one.
+	// ShrinkEnvelope keeps the container sum and the Guaranteed pairing.
+	if allowLower && live != nil && spec.Resources != nil {
+		probe := &corev1.Pod{Spec: *spec}
+		probe.Spec.Resources = raised.DeepCopy()
+		if shrunk := resize.ShrinkEnvelope(probe, live, false, false); shrunk != nil {
+			chosen = shrunk
+		}
+	}
+	if spec.Resources != nil && resourcesExactEqual(*spec.Resources, *chosen) {
 		return false
 	}
-	spec.Resources = raised
+	spec.Resources = chosen
 	return true
 }
 
@@ -713,20 +724,38 @@ func raiseTemplateEnvelope(spec *corev1.PodSpec, live *corev1.ResourceRequiremen
 // invent a template envelope. A list error must not look like "no envelope":
 // persist would write container recs and drop a live envelope on the next
 // rollout.
-func (r *AttunePolicyReconciler) liveWorkloadEnvelope(ctx context.Context, w client.Object) (*corev1.ResourceRequirements, error) {
+func (r *AttunePolicyReconciler) liveWorkloadEnvelope(ctx context.Context, w client.Object) (*corev1.ResourceRequirements, bool, error) {
 	if r == nil || w == nil {
-		return nil, nil
+		return nil, false, nil
 	}
 	pods, err := r.getPodsForWorkload(ctx, w)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
+	var first *corev1.ResourceRequirements
+	allowLower := true
+	saw := false
 	for i := range pods {
-		if pods[i].Spec.Resources != nil {
-			return pods[i].Spec.Resources.DeepCopy(), nil
+		env := pods[i].Spec.Resources
+		if env == nil {
+			continue
+		}
+		if pods[i].Annotations[resize.AnnotationEnvelopeBaseline] == "" {
+			allowLower = false
+		}
+		if !saw {
+			first = env.DeepCopy()
+			saw = true
+			continue
+		}
+		if !resourcesExactEqual(*first, *env) {
+			allowLower = false
 		}
 	}
-	return nil, nil
+	if !saw {
+		return nil, false, nil
+	}
+	return first, allowLower, nil
 }
 
 // applyContainerResources writes want onto a container. Persist merges so

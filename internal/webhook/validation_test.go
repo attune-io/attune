@@ -2320,6 +2320,28 @@ func TestWarn_TemplatePersistenceAfterSuccessfulResizeInRecommendMode(t *testing
 	assert.Contains(t, w, "templatePersistence.when=AfterSuccessfulResize has no effect in Recommend mode; use OnRecommendation or a resizing mode")
 }
 
+func TestWarn_AllowResizePreemption(t *testing.T) {
+	validator := &AttunePolicyValidator{}
+	on := validPolicy()
+	enabled := true
+	on.Spec.UpdateStrategy.AllowResizePreemption = &enabled
+	w, err := validator.ValidateCreate(context.Background(), on)
+	assert.NoError(t, err)
+	assert.Contains(t, w, allowResizePreemptionWarning)
+
+	off := validPolicy()
+	disabled := false
+	off.Spec.UpdateStrategy.AllowResizePreemption = &disabled
+	w, err = validator.ValidateCreate(context.Background(), off)
+	assert.NoError(t, err)
+	assert.NotContains(t, w, allowResizePreemptionWarning)
+
+	unset := validPolicy()
+	w, err = validator.ValidateCreate(context.Background(), unset)
+	assert.NoError(t, err)
+	assert.NotContains(t, w, allowResizePreemptionWarning)
+}
+
 func TestWarn_BudgetCapsInRecommendMode(t *testing.T) {
 	validator := &AttunePolicyValidator{}
 	policy := validPolicy()

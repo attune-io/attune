@@ -36,6 +36,20 @@ const (
 	AnnotationOriginalPodMemoryRequest = "attune.io/original-pod-memory-request"
 	AnnotationOriginalPodCPULimit      = "attune.io/original-pod-cpu-limit"
 	AnnotationOriginalPodMemoryLimit   = "attune.io/original-pod-memory-limit"
+
+	// Baseline is the envelope before Attune's first raise. It is not
+	// cleared when resize tracking ends.
+	AnnotationEnvelopeBaseline              = "attune.io/envelope-baseline"
+	AnnotationEnvelopeBaselineCPURequest    = "attune.io/envelope-baseline-cpu-request"
+	AnnotationEnvelopeBaselineMemoryRequest = "attune.io/envelope-baseline-memory-request"
+	AnnotationEnvelopeBaselineCPULimit      = "attune.io/envelope-baseline-cpu-limit"
+	AnnotationEnvelopeBaselineMemoryLimit   = "attune.io/envelope-baseline-memory-limit"
+
+	// Last-written is the envelope Attune last sent, not a floor.
+	AnnotationEnvelopeLastCPURequest    = "attune.io/envelope-last-written-cpu-request"
+	AnnotationEnvelopeLastMemoryRequest = "attune.io/envelope-last-written-memory-request"
+	AnnotationEnvelopeLastCPULimit      = "attune.io/envelope-last-written-cpu-limit"
+	AnnotationEnvelopeLastMemoryLimit   = "attune.io/envelope-last-written-memory-limit"
 )
 
 const (
@@ -117,6 +131,16 @@ func DecideCreateEnvelope(pod *corev1.Pod, requestsOnlyCPU, requestsOnlyMem bool
 	return EnvelopeDecision{Raised: raised}
 }
 
+// EnvelopeCoversContainers reports whether env is at least the container
+// request sum and each container limit for CPU and memory. A nil envelope
+// does not cover the pod.
+func EnvelopeCoversContainers(pod *corev1.Pod, env *corev1.ResourceRequirements) bool {
+	if pod == nil || env == nil {
+		return false
+	}
+	return !containersExceedEnvelope(pod, env)
+}
+
 func containersExceedEnvelope(pod *corev1.Pod, env *corev1.ResourceRequirements) bool {
 	if pod == nil || env == nil {
 		return false
@@ -180,6 +204,251 @@ func RaiseToCover(pod *corev1.Pod) *corev1.ResourceRequirements {
 		raised.Limits[res] = newLim
 	}
 	return raised
+}
+
+// ShrinkEnvelope copies pod.Spec.Resources and lowers CPU and memory
+// requests to max(baseline, sumContainerRequests). Limits move only as
+// the QoS rules allow. nil means do not write spec.resources.
+// The function never invents an envelope, never raises, and never
+// returns a quantity below the container sum or below a single
+// container limit.
+func ShrinkEnvelope(pod *corev1.Pod, baseline *corev1.ResourceRequirements, requestsOnlyCPU, requestsOnlyMem bool) *corev1.ResourceRequirements {
+	if pod == nil || pod.Spec.Resources == nil {
+		return nil
+	}
+	current := pod.Spec.Resources
+	out := current.DeepCopy()
+	if out == nil {
+		return nil
+	}
+	guaranteed := shrinkClassGuaranteed(pod)
+	for _, res := range []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory} {
+		cur, has := envelopeQuantity(current.Requests, res)
+		if !has {
+			continue
+		}
+		sum := sumContainerRequests(pod, res)
+		floor := cur.DeepCopy()
+		if baseline != nil {
+			if bq, ok := envelopeQuantity(baseline.Requests, res); ok {
+				floor = bq.DeepCopy()
+			}
+		}
+		desired := qtyMax(floor, sum)
+		if desired.Cmp(cur) >= 0 {
+			continue
+		}
+		requestsOnly := requestsOnlyCPU
+		if res == corev1.ResourceMemory {
+			requestsOnly = requestsOnlyMem
+		}
+		curLim, hasLim := envelopeQuantity(current.Limits, res)
+		if guaranteed {
+			if !hasLim {
+				continue
+			}
+			// The floor is the baseline request, not a Burstable limit that
+			// was left behind when the envelope became Guaranteed.
+			if maxCL, ok := maxContainerLimit(pod, res); ok && maxCL.Cmp(desired) > 0 {
+				desired = maxCL.DeepCopy()
+			}
+			if desired.Cmp(cur) >= 0 {
+				continue
+			}
+			setEnvelopeQty(out, true, res, desired)
+			setEnvelopeQty(out, false, res, desired)
+			continue
+		}
+		if hasLim && desired.Cmp(curLim) > 0 {
+			continue
+		}
+		setEnvelopeQty(out, true, res, desired)
+		if !hasLim || requestsOnly {
+			continue
+		}
+		newLim := desired.DeepCopy()
+		if maxCL, ok := maxContainerLimit(pod, res); ok {
+			newLim = qtyMax(newLim, maxCL)
+		}
+		if baseLim, ok := envelopeQuantity(baselineLimits(baseline), res); ok {
+			newLim = qtyMax(newLim, baseLim)
+		}
+		if newLim.Cmp(curLim) > 0 {
+			continue
+		}
+		setEnvelopeQty(out, false, res, newLim)
+	}
+	if requirementsQOS(*current) != requirementsQOS(*out) {
+		return nil
+	}
+	if !envelopeStrictlySmaller(current, out) {
+		return nil
+	}
+	return out
+}
+
+func shrinkClassGuaranteed(pod *corev1.Pod) bool {
+	if pod == nil {
+		return false
+	}
+	switch pod.Status.QOSClass {
+	case corev1.PodQOSGuaranteed:
+		return true
+	case corev1.PodQOSBurstable, corev1.PodQOSBestEffort:
+		return false
+	default:
+		return envelopeIsGuaranteed(pod.Spec.Resources)
+	}
+}
+
+func baselineLimits(baseline *corev1.ResourceRequirements) corev1.ResourceList {
+	if baseline == nil {
+		return nil
+	}
+	return baseline.Limits
+}
+
+func setEnvelopeQty(env *corev1.ResourceRequirements, request bool, res corev1.ResourceName, q resource.Quantity) {
+	if request {
+		if env.Requests == nil {
+			env.Requests = corev1.ResourceList{}
+		}
+		env.Requests[res] = q.DeepCopy()
+		return
+	}
+	if env.Limits == nil {
+		env.Limits = corev1.ResourceList{}
+	}
+	env.Limits[res] = q.DeepCopy()
+}
+
+func envelopeStrictlySmaller(current, out *corev1.ResourceRequirements) bool {
+	smaller := false
+	for _, res := range []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory} {
+		for _, request := range []bool{true, false} {
+			var curList, outList corev1.ResourceList
+			if request {
+				curList, outList = current.Requests, out.Requests
+			} else {
+				curList, outList = current.Limits, out.Limits
+			}
+			cq, cok := envelopeQuantity(curList, res)
+			oq, ook := envelopeQuantity(outList, res)
+			if cok && ook {
+				if oq.Cmp(cq) > 0 {
+					return false
+				}
+				if oq.Cmp(cq) < 0 {
+					smaller = true
+				}
+			}
+		}
+	}
+	return smaller
+}
+
+// StampEnvelopeBaseline records the pre-raise envelope. A later call does
+// not lift an existing marker.
+func StampEnvelopeBaseline(pod *corev1.Pod, env *corev1.ResourceRequirements) {
+	if pod == nil || env == nil {
+		return
+	}
+	if pod.Annotations == nil {
+		pod.Annotations = map[string]string{}
+	}
+	if pod.Annotations[AnnotationEnvelopeBaseline] != "" {
+		return
+	}
+	pod.Annotations[AnnotationEnvelopeBaseline] = "true"
+	writeEnvelopeQuantities(pod.Annotations, env, true)
+}
+
+// StampEnvelopeLastWritten records the envelope Attune is admitting or
+// has just written. It is not a floor.
+func StampEnvelopeLastWritten(pod *corev1.Pod, env *corev1.ResourceRequirements) {
+	if pod == nil || env == nil {
+		return
+	}
+	if pod.Annotations == nil {
+		pod.Annotations = map[string]string{}
+	}
+	writeEnvelopeQuantities(pod.Annotations, env, false)
+}
+
+func writeEnvelopeQuantities(ann map[string]string, env *corev1.ResourceRequirements, baseline bool) {
+	if ann == nil || env == nil {
+		return
+	}
+	reqCPU, reqMem := AnnotationEnvelopeLastCPURequest, AnnotationEnvelopeLastMemoryRequest
+	limCPU, limMem := AnnotationEnvelopeLastCPULimit, AnnotationEnvelopeLastMemoryLimit
+	if baseline {
+		reqCPU, reqMem = AnnotationEnvelopeBaselineCPURequest, AnnotationEnvelopeBaselineMemoryRequest
+		limCPU, limMem = AnnotationEnvelopeBaselineCPULimit, AnnotationEnvelopeBaselineMemoryLimit
+	}
+	note := func(key string, list corev1.ResourceList, res corev1.ResourceName) {
+		q, ok := envelopeQuantity(list, res)
+		if !ok {
+			return
+		}
+		ann[key] = q.String()
+	}
+	note(reqCPU, env.Requests, corev1.ResourceCPU)
+	note(reqMem, env.Requests, corev1.ResourceMemory)
+	note(limCPU, env.Limits, corev1.ResourceCPU)
+	note(limMem, env.Limits, corev1.ResourceMemory)
+}
+
+// ParseEnvelopeBaseline reads the baseline annotation. A parse error is
+// reported and the live envelope must be left alone.
+func ParseEnvelopeBaseline(ann map[string]string) (*corev1.ResourceRequirements, error) {
+	return parseEnvelopeAnnotations(ann, true)
+}
+
+// ParseEnvelopeLastWritten reads the last-written annotation.
+func ParseEnvelopeLastWritten(ann map[string]string) (*corev1.ResourceRequirements, error) {
+	return parseEnvelopeAnnotations(ann, false)
+}
+
+func parseEnvelopeAnnotations(ann map[string]string, baseline bool) (*corev1.ResourceRequirements, error) {
+	if ann == nil {
+		return nil, nil
+	}
+	if baseline && ann[AnnotationEnvelopeBaseline] == "" {
+		return nil, nil
+	}
+	reqCPU, reqMem := AnnotationEnvelopeLastCPURequest, AnnotationEnvelopeLastMemoryRequest
+	limCPU, limMem := AnnotationEnvelopeLastCPULimit, AnnotationEnvelopeLastMemoryLimit
+	if baseline {
+		reqCPU, reqMem = AnnotationEnvelopeBaselineCPURequest, AnnotationEnvelopeBaselineMemoryRequest
+		limCPU, limMem = AnnotationEnvelopeBaselineCPULimit, AnnotationEnvelopeBaselineMemoryLimit
+	}
+	out := &corev1.ResourceRequirements{}
+	var saw bool
+	for _, item := range []struct {
+		key     string
+		request bool
+		res     corev1.ResourceName
+	}{
+		{reqCPU, true, corev1.ResourceCPU},
+		{reqMem, true, corev1.ResourceMemory},
+		{limCPU, false, corev1.ResourceCPU},
+		{limMem, false, corev1.ResourceMemory},
+	} {
+		raw := ann[item.key]
+		if raw == "" {
+			continue
+		}
+		q, err := resource.ParseQuantity(raw)
+		if err != nil {
+			return nil, fmt.Errorf("parsing %s: %w", item.key, err)
+		}
+		setEnvelopeQty(out, item.request, item.res, q)
+		saw = true
+	}
+	if !saw {
+		return nil, nil
+	}
+	return out, nil
 }
 
 func requestsOnlyBurstableWouldLiftLimit(in EnvelopeInput, raised *corev1.ResourceRequirements) bool {

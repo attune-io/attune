@@ -313,7 +313,6 @@ func TestValidate_SurgeHistoryListOnlyWhenNeeded(t *testing.T) {
 	}
 	fakeReader := surgeValidator(t).Client
 	errReader := func(*testing.T) client.Reader { return errListReader{Reader: fakeReader} }
-	noList := func(t *testing.T) client.Reader { return noListReader{Reader: fakeReader, t: t} }
 	clusterErr := func(*testing.T) client.Reader { return clusterListErrReader{Reader: fakeReader} }
 
 	cases := []struct {
@@ -328,9 +327,11 @@ func TestValidate_SurgeHistoryListOnlyWhenNeeded(t *testing.T) {
 			reader: errReader,
 		},
 		{
-			name:   "no surge, no history, no list",
+			// Preemption's effective value lists defaults when the policy
+			// pointer is nil. Surge still does not need that list.
+			name:   "no surge, no history, empty defaults list",
 			mutate: func(*attunev1alpha1.AttunePolicy) {},
-			reader: noList,
+			reader: func(*testing.T) client.Reader { return fakeReader },
 		},
 		{
 			name: "empty cpu surge block, no history, list error ignored",
@@ -381,14 +382,14 @@ func TestValidate_SurgeHistoryListOnlyWhenNeeded(t *testing.T) {
 			wantErr: []string{"listing AttuneDefaults: cluster list injected"},
 		},
 		{
-			name: "container surge is rejected as policy-wide without a list",
+			name: "container surge is rejected as policy-wide",
 			mutate: func(p *attunev1alpha1.AttunePolicy) {
 				p.Spec.ContainerPolicies = []attunev1alpha1.ContainerResourcePolicy{{
 					ContainerName: "app",
 					CPU:           &attunev1alpha1.ResourceConfig{Surge: &attunev1alpha1.Surge{Window: window(2 * time.Hour)}},
 				}}
 			},
-			reader:  noList,
+			reader:  func(*testing.T) client.Reader { return fakeReader },
 			wantErr: []string{"surge is policy-wide"},
 		},
 	}
@@ -419,4 +420,36 @@ func TestValidate_SurgeHistoryListOnlyWhenNeeded(t *testing.T) {
 			check(t, err)
 		})
 	}
+}
+
+func TestWarn_AllowResizePreemptionEffective(t *testing.T) {
+	enabled := true
+	defaults := &attunev1alpha1.AttuneDefaults{
+		ObjectMeta: metav1.ObjectMeta{Name: "cluster"},
+		Spec: attunev1alpha1.AttuneDefaultsSpec{
+			UpdateStrategy: &attunev1alpha1.UpdateStrategy{AllowResizePreemption: &enabled},
+		},
+	}
+	inherited := validPolicy()
+	inherited.Namespace = "default"
+	warnings, err := surgeValidator(t, defaults).ValidateCreate(context.Background(), inherited)
+	require.NoError(t, err)
+	assert.Contains(t, warnings, allowResizePreemptionWarning)
+
+	disabled := false
+	explicitOff := validPolicy()
+	explicitOff.Namespace = "default"
+	explicitOff.Spec.UpdateStrategy.AllowResizePreemption = &disabled
+	offReader := noListReader{Reader: surgeValidator(t, defaults).Client, t: t}
+	warnings, err = (&AttunePolicyValidator{Client: offReader}).ValidateCreate(context.Background(), explicitOff)
+	require.NoError(t, err)
+	assert.NotContains(t, warnings, allowResizePreemptionWarning)
+
+	explicitOn := validPolicy()
+	explicitOn.Namespace = "default"
+	explicitOn.Spec.UpdateStrategy.AllowResizePreemption = &enabled
+	onReader := noListReader{Reader: surgeValidator(t).Client, t: t}
+	warnings, err = (&AttunePolicyValidator{Client: onReader}).ValidateCreate(context.Background(), explicitOn)
+	require.NoError(t, err)
+	assert.Contains(t, warnings, allowResizePreemptionWarning)
 }

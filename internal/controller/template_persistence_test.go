@@ -36,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	attunev1alpha1 "github.com/attune-io/attune/api/v1alpha1"
+	"github.com/attune-io/attune/internal/resize"
 	"github.com/attune-io/attune/internal/safety"
 )
 
@@ -128,7 +129,7 @@ func TestApplyResourcesToPodSpec_NoOpWhenEqual(t *testing.T) {
 			},
 		},
 	}
-	assert.False(t, applyResourcesToPodSpec(spec, desired, false, nil))
+	assert.False(t, applyResourcesToPodSpec(spec, desired, false, nil, false))
 }
 
 func TestApplyResourcesToPodSpec_UpdatesContainer(t *testing.T) {
@@ -151,7 +152,7 @@ func TestApplyResourcesToPodSpec_UpdatesContainer(t *testing.T) {
 			},
 		},
 	}
-	assert.True(t, applyResourcesToPodSpec(spec, desired, false, nil))
+	assert.True(t, applyResourcesToPodSpec(spec, desired, false, nil, false))
 	assert.Equal(t, int64(200), spec.Containers[0].Resources.Requests.Cpu().MilliValue())
 }
 
@@ -189,7 +190,7 @@ func TestApplyResourcesToPodSpec_NativeSidecarInitContainer(t *testing.T) {
 			Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("99m")},
 		},
 	}
-	assert.True(t, applyResourcesToPodSpec(spec, desired, false, nil))
+	assert.True(t, applyResourcesToPodSpec(spec, desired, false, nil, false))
 	assert.Equal(t, int64(80), spec.InitContainers[0].Resources.Requests.Cpu().MilliValue())
 	assert.Equal(t, int64(10), spec.InitContainers[1].Resources.Requests.Cpu().MilliValue(),
 		"non-native init container must not be modified")
@@ -241,7 +242,7 @@ func TestApplyResourcesToPodSpec_RequestsOnlyKeepsLimitsAndNoOps(t *testing.T) {
 		},
 	}
 
-	assert.False(t, applyResourcesToPodSpec(spec, desired, false, nil),
+	assert.False(t, applyResourcesToPodSpec(spec, desired, false, nil, false),
 		"RequestsOnly with matching requests must not treat leftover limits as a change")
 	assert.Equal(t, int64(200), spec.Containers[0].Resources.Requests.Cpu().MilliValue())
 	assert.True(t, spec.Containers[0].Resources.Requests.Memory().Equal(resource.MustParse("256Mi")))
@@ -280,11 +281,52 @@ func TestRaiseTemplateEnvelope_LiveRaisedOntoTemplate(t *testing.T) {
 			corev1.ResourceMemory: mem128,
 		},
 	}
-	assert.True(t, raiseTemplateEnvelope(spec, live))
+	assert.True(t, raiseTemplateEnvelope(spec, live, false))
 	require.NotNil(t, spec.Resources)
 	assert.True(t, spec.Resources.Requests[corev1.ResourceCPU].Equal(cpu500),
 		"live envelope should raise to cover container sum, got %s", spec.Resources.Requests.Cpu().String())
 	assert.True(t, spec.Resources.Requests[corev1.ResourceMemory].Equal(mem256))
+}
+
+func TestRaiseTemplateEnvelope_FollowsAgreedLiveDown(t *testing.T) {
+	cpu300, err := resource.ParseQuantity("300m")
+	require.NoError(t, err)
+	cpu800, err := resource.ParseQuantity("800m")
+	require.NoError(t, err)
+	mem128, err := resource.ParseQuantity("128Mi")
+	require.NoError(t, err)
+	mem512, err := resource.ParseQuantity("512Mi")
+	require.NoError(t, err)
+
+	spec := &corev1.PodSpec{
+		Resources: &corev1.ResourceRequirements{
+			Requests: corev1.ResourceList{
+				corev1.ResourceCPU:    cpu800,
+				corev1.ResourceMemory: mem512,
+			},
+		},
+		Containers: []corev1.Container{{
+			Name: "app",
+			Resources: corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{
+					corev1.ResourceCPU:    cpu300,
+					corev1.ResourceMemory: mem128,
+				},
+			},
+		}},
+	}
+	live := &corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU:    cpu300,
+			corev1.ResourceMemory: mem128,
+		},
+	}
+	assert.False(t, raiseTemplateEnvelope(spec, live, false))
+	assert.True(t, spec.Resources.Requests[corev1.ResourceCPU].Equal(cpu800))
+	assert.True(t, raiseTemplateEnvelope(spec, live, true))
+	assert.True(t, spec.Resources.Requests[corev1.ResourceCPU].Equal(cpu300),
+		"agreed live envelope should lower template slack, got %s", spec.Resources.Requests.Cpu().String())
+	assert.True(t, spec.Resources.Requests[corev1.ResourceMemory].Equal(mem128))
 }
 
 func TestRaiseTemplateEnvelope_LiveNoneDoesNotInvent(t *testing.T) {
@@ -304,7 +346,7 @@ func TestRaiseTemplateEnvelope_LiveNoneDoesNotInvent(t *testing.T) {
 			},
 		}},
 	}
-	assert.False(t, raiseTemplateEnvelope(spec, nil))
+	assert.False(t, raiseTemplateEnvelope(spec, nil, false))
 	assert.Nil(t, spec.Resources, "must not invent a template envelope when live had none")
 }
 
@@ -638,7 +680,7 @@ func TestApplyResourcesToPodSpec_RequestsOnlyUpdatesRequestsKeepsLimits(t *testi
 		},
 	}
 
-	assert.True(t, applyResourcesToPodSpec(spec, desired, false, nil))
+	assert.True(t, applyResourcesToPodSpec(spec, desired, false, nil, false))
 	assert.Equal(t, int64(200), spec.Containers[0].Resources.Requests.Cpu().MilliValue())
 	assert.True(t, spec.Containers[0].Resources.Requests.Memory().Equal(resource.MustParse("256Mi")))
 	require.NotNil(t, spec.Containers[0].Resources.Limits)
@@ -3211,4 +3253,74 @@ func TestApplyTemplatePersistence_FractionalPodLimitRaisedToContainerLimit(t *te
 	podLim := podSpec.Resources.Limits[corev1.ResourceMemory]
 	assert.GreaterOrEqual(t, podLim.Cmp(containerLim), 0,
 		"pod limit %s must cover container limit %s", podLim.String(), containerLim.String())
+}
+
+func TestLiveWorkloadEnvelope(t *testing.T) {
+	t.Parallel()
+	env := func(t *testing.T, cpu string) *corev1.ResourceRequirements {
+		t.Helper()
+		return &corev1.ResourceRequirements{Requests: corev1.ResourceList{
+			corev1.ResourceCPU:    parseQty(t, cpu),
+			corev1.ResourceMemory: parseQty(t, "128Mi"),
+		}}
+	}
+	pod := func(t *testing.T, name, cpu string, marked bool) *corev1.Pod {
+		t.Helper()
+		p := newTestPod(name, "default", map[string]string{"app": "api-server"})
+		p.Spec.Resources = env(t, cpu)
+		if marked {
+			if p.Annotations == nil {
+				p.Annotations = map[string]string{}
+			}
+			p.Annotations[resize.AnnotationEnvelopeBaseline] = "true"
+		}
+		return p
+	}
+	deploy := newTestDeployment("api-server", "default", map[string]string{"app": "api-server"})
+	newRec := func(t *testing.T, pods ...client.Object) *AttunePolicyReconciler {
+		t.Helper()
+		objs := append([]client.Object{deploy.DeepCopy()}, pods...)
+		r := NewAttunePolicyReconciler()
+		r.Scheme = testScheme()
+		r.Client = fake.NewClientBuilder().WithScheme(r.Scheme).WithObjects(objs...).Build()
+		return r
+	}
+
+	t.Run("agreed markers allow lower", func(t *testing.T) {
+		t.Parallel()
+		r := newRec(t, pod(t, "a", "200m", true), pod(t, "b", "200m", true))
+		got, allow, err := r.liveWorkloadEnvelope(context.Background(), deploy)
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		assert.True(t, allow)
+		assert.True(t, got.Requests.Cpu().Equal(parseQty(t, "200m")))
+	})
+	t.Run("missing marker", func(t *testing.T) {
+		t.Parallel()
+		r := newRec(t, pod(t, "a", "200m", true), pod(t, "b", "200m", false))
+		_, allow, err := r.liveWorkloadEnvelope(context.Background(), deploy)
+		require.NoError(t, err)
+		assert.False(t, allow)
+	})
+	t.Run("different requests", func(t *testing.T) {
+		t.Parallel()
+		r := newRec(t, pod(t, "a", "200m", true), pod(t, "b", "300m", true))
+		_, allow, err := r.liveWorkloadEnvelope(context.Background(), deploy)
+		require.NoError(t, err)
+		assert.False(t, allow)
+	})
+	t.Run("list error", func(t *testing.T) {
+		t.Parallel()
+		r := NewAttunePolicyReconciler()
+		r.Scheme = testScheme()
+		r.Client = fake.NewClientBuilder().WithScheme(r.Scheme).WithInterceptorFuncs(interceptor.Funcs{
+			List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+				return fmt.Errorf("list down")
+			},
+		}).Build()
+		got, allow, err := r.liveWorkloadEnvelope(context.Background(), deploy)
+		require.Error(t, err)
+		assert.False(t, allow)
+		assert.Nil(t, got)
+	})
 }

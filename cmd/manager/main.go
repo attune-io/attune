@@ -364,7 +364,8 @@ func main() {
 		"allowInPlaceMemoryLimitDecrease", caps.AllowInPlaceMemoryLimitDecrease,
 		"podsResize", caps.PodsResize,
 		"podLevelResourcesField", caps.PodLevelResourcesField,
-		"inPlacePodLevelResources", caps.InPlacePodLevelResources)
+		"inPlacePodLevelResources", caps.InPlacePodLevelResources,
+		"schedulerResizePreemption", caps.SchedulerResizePreemption)
 	reconciler.CollectorTTL = collectorTTL
 	reconciler.MaxConcurrentReconciles = maxConcurrentReconciles
 	reconciler.MaxWorkloadWorkers = maxWorkloadWorkers

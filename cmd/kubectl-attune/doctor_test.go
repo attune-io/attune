@@ -170,7 +170,10 @@ func TestRunDoctorChecks_VersionAndDiscovery(t *testing.T) {
 	t.Run("pass 1.32 with resize", func(t *testing.T) {
 		t.Parallel()
 		results := runDoctorChecks(ctx, resizeDiscovery("1", "32", true), nil, nil, nil, nil)
-		require.Len(t, results, 5)
+		require.Len(t, results, 6)
+		preempt := doctorNamed(results, "Resize preemption")
+		assert.True(t, preempt.ok)
+		assert.False(t, preempt.required)
 		assert.True(t, doctorNamed(results, "Kubernetes version").ok, doctorNamed(results, "Kubernetes version").detail)
 		assert.True(t, doctorNamed(results, "pods/resize").ok, doctorNamed(results, "pods/resize").detail)
 		prom := doctorNamed(results, "Prometheus")
@@ -179,6 +182,22 @@ func TestRunDoctorChecks_VersionAndDiscovery(t *testing.T) {
 		policies := doctorNamed(results, "AttunePolicies")
 		assert.False(t, policies.ok)
 		assert.Contains(t, policies.detail, "no AttunePolicies in scope")
+		assert.False(t, doctorFailed(results))
+		assert.Equal(t, "missing row", doctorNamed(results, "LimitedSwap").detail)
+	})
+
+	t.Run("pass 1.38 limited swap is informational", func(t *testing.T) {
+		t.Parallel()
+		results := runDoctorChecks(ctx, resizeDiscovery("1", "38", true), nil, nil, nil, nil)
+		require.Len(t, results, 7)
+		swap := doctorNamed(results, "LimitedSwap")
+		assert.True(t, swap.ok)
+		assert.False(t, swap.required)
+		assert.Contains(t, swap.detail, "LimitedSwap")
+		assert.NotContains(t, swap.detail, "node swap config")
+		preempt := doctorNamed(results, "Resize preemption")
+		assert.False(t, preempt.ok)
+		assert.False(t, preempt.required)
 		assert.False(t, doctorFailed(results))
 	})
 
@@ -383,6 +402,23 @@ func TestRunDoctorChecks_PrometheusOptional(t *testing.T) {
 		require.False(t, doctorNamed(results, "Prometheus").ok, "skip-only 401 is WARN, not ok: %s", doctorNamed(results, "Prometheus").detail)
 		assert.Contains(t, doctorNamed(results, "Prometheus").detail, "401")
 	})
+}
+
+func TestDoctorResizePreemptionRow(t *testing.T) {
+	t.Parallel()
+	old := doctorResizePreemptionResult(nil, nil)
+	assert.True(t, old.ok)
+	assert.False(t, old.required)
+
+	before := doctorResizePreemptionResult(&cluster.Capabilities{Major: 1, Minor: 37}, nil)
+	assert.True(t, before.ok)
+	assert.Contains(t, before.detail, "not on by default")
+
+	warn := doctorResizePreemptionResult(&cluster.Capabilities{Major: 1, Minor: 38, SchedulerResizePreemption: true}, nil)
+	assert.False(t, warn.ok)
+	assert.False(t, warn.required)
+	assert.Contains(t, warn.detail, "DeferredPodScheduling")
+	assert.False(t, doctorFailed([]doctorResult{warn}))
 }
 
 func TestArgsHavePrometheusOperatorAuth(t *testing.T) {

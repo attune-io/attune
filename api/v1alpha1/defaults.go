@@ -66,8 +66,12 @@ const (
 	DefaultResizeMethod                     = ResizeMethodInPlaceOnly
 	DefaultMinimumDataPoints          int32 = 48
 	DefaultAutoRevert                       = true
-	DefaultMaxConcurrentResizes       int32 = 1
-	DefaultQueryStep                        = 5 * time.Minute
+	// DefaultAllowResizePreemption refuses a Deferred grow. Nil stays
+	// nil through MergeDefaults so an AttuneDefaults true can opt in.
+	// ApplyBuiltInDefaults sets false only when the pointer is still nil.
+	DefaultAllowResizePreemption       = false
+	DefaultMaxConcurrentResizes  int32 = 1
+	DefaultQueryStep                   = 5 * time.Minute
 	// DefaultExcludeKnownSidecars skips well-known mesh/sidecar container
 	// names unless the policy or AttuneDefaults sets excludeKnownSidecars
 	// to false.

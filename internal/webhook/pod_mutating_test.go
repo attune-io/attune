@@ -48,6 +48,7 @@ import (
 	attunev1alpha1 "github.com/attune-io/attune/api/v1alpha1"
 	"github.com/attune-io/attune/internal/conflict"
 	"github.com/attune-io/attune/internal/operatormetrics"
+	"github.com/attune-io/attune/internal/resize"
 )
 
 // patchedPod applies the admission response patches to the original pod bytes.
@@ -312,6 +313,29 @@ func TestPodMutatingHandler_HappyPath(t *testing.T) {
 	assert.Equal(t, resource.MustParse("256Mi"), mutatedPod.Spec.Containers[0].Resources.Requests[corev1.ResourceMemory])
 	assert.Equal(t, "applied", mutatedPod.Annotations[AnnotationInitialSizing])
 	assert.Equal(t, "default/my-policy", mutatedPod.Annotations[AnnotationInitialSizingPolicy])
+}
+
+func TestPodMutatingHandler_EnvelopeBaseline(t *testing.T) {
+	policy := testPolicy("my-policy", "default", "Deployment", "my-app", true, attunev1alpha1.UpdateTypeAuto)
+	policy.Status.Recommendations[0].Containers[0].Recommended.CPURequest = resource.MustParse("800m")
+	pod := testPod("my-app-abc-xyz", "ReplicaSet", "my-app-abc")
+	pod.Spec.Resources = &corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("200m"),
+			corev1.ResourceMemory: resource.MustParse("64Mi"),
+		},
+	}
+
+	cl := admissionClientBuilder().WithObjects(policy, testNamespace("default", nil)).Build()
+	handler := &PodMutatingHandler{Client: cl, Logger: logr.Discard()}
+	req := makeAdmissionRequest(t, pod, "default")
+	resp := handler.Handle(context.Background(), req)
+	require.True(t, resp.Allowed, resp.Result)
+	mutated := patchedPod(t, req.Object.Raw, resp)
+	assert.Equal(t, "true", mutated.Annotations[resize.AnnotationEnvelopeBaseline])
+	assert.Equal(t, "200m", mutated.Annotations[resize.AnnotationEnvelopeBaselineCPURequest])
+	assert.Equal(t, "800m", mutated.Annotations[resize.AnnotationEnvelopeLastCPURequest])
+	assert.True(t, mutated.Spec.Resources.Requests.Cpu().Equal(resource.MustParse("800m")))
 }
 
 func TestPodMutatingHandler_SkipAnnotation(t *testing.T) {

@@ -19,6 +19,7 @@ package cluster
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
@@ -60,6 +61,9 @@ func Discover(ctx context.Context, disco discovery.DiscoveryInterface, nodes Nod
 	caps.PodLevelResourcesField = podLevelResourcesField(disco, caps, log)
 	caps.InPlacePodLevelResources = inPlacePodLevelResources(ctx, nodes, caps, log)
 	caps.HPAScaleToZero = hpaScaleToZero(disco, caps, log)
+	// Not a declared feature. v1.38 defaults the gate on.
+	// A forced-off 1.38 gate is treated as on (over-refuse).
+	caps.SchedulerResizePreemption = k8sAtLeast(caps.Major, caps.Minor, 38)
 	return caps, nil
 }
 
@@ -178,20 +182,29 @@ func inPlacePodLevelResources(ctx context.Context, nodes NodeLister, caps *Capab
 		log.V(1).Info("node list failed; InPlacePodLevelResources from GitVersion", "error", err)
 		return k8sAtLeast(caps.Major, caps.Minor, 36)
 	}
-	return inPlaceFromDeclaredFeatures(list, caps.Major, caps.Minor)
+	on, reason := inPlaceFromDeclaredFeatures(list, caps.Major, caps.Minor)
+	if on && reason == "ga-omission" {
+		log.V(1).Info("in-place pod-level resources enabled", "inPlacePodLevelResources", true, "reason", "ga-omission")
+	}
+	return on
 }
 
 // inPlaceFromDeclaredFeatures is the three-way probe:
-//  1. any Ready node lists the feature name => true
-//  2. any Ready node has a non-empty list that omits the name => false
+//  1. any Ready node lists the feature name => true, even beside a
+//     pre-1.38 omit or a Windows node
+//  2. any Ready node has a non-empty list that omits the name, and
+//     nobody lists it: false before control-plane 1.38. At 1.38+ the
+//     omission is a dropped GA name only when every omitting Ready
+//     kubelet is 1.38+ and at least one is not Windows. An unparsable
+//     kubelet version counts as pre-GA.
 //  3. every Ready node has nil/empty declaredFeatures => GitVersion >= 1.36
 //
-// When the feature later GAs, kubelets stop listing the name. Empty
-// plus GitVersion past that GA minor stays true via case 3. Do not
-// freeze "name absent => false" forever.
-func inPlaceFromDeclaredFeatures(list *corev1.NodeList, major, minor uint) bool {
+// Case 3 does not cover a dropped name on a non-empty list. After GA,
+// kubelets drop this name and keep listing other features. That path
+// is case 2.
+func inPlaceFromDeclaredFeatures(list *corev1.NodeList, major, minor uint) (bool, string) {
 	if list == nil {
-		return k8sAtLeast(major, minor, 36)
+		return k8sAtLeast(major, minor, 36), ""
 	}
 	seenName := false
 	seenNonEmptyOmit := false
@@ -211,12 +224,73 @@ func inPlaceFromDeclaredFeatures(list *corev1.NodeList, major, minor uint) bool 
 		seenNonEmptyOmit = true
 	}
 	if seenName {
-		return true
+		return true, ""
 	}
 	if seenNonEmptyOmit {
+		// Before GA the gate can be off. Omission is off.
+		if !k8sAtLeast(major, minor, 38) {
+			return false, ""
+		}
+		// Control plane is GA and the gate is locked on for Linux.
+		// Omission is "dropped name", not "gate off", only when every
+		// Ready node that omitted the name is a 1.38+ kubelet and at
+		// least one of those nodes is not Windows.
+		if omitNodePredatesGA(list) || !omitNodeHasNonWindows(list) {
+			return false, ""
+		}
+		return true, "ga-omission"
+	}
+	return k8sAtLeast(major, minor, 36), ""
+}
+
+// omitNodePredatesGA is true when any Ready node with a non-empty list
+// that omits the feature has an unparsable kubelet version or a version
+// below 1.38. An empty version is unparsable.
+func omitNodePredatesGA(list *corev1.NodeList) bool {
+	if list == nil {
+		return true
+	}
+	for i := range list.Items {
+		node := &list.Items[i]
+		if !omittingReadyNode(node) {
+			continue
+		}
+		major, minor, ok := ParseGitVersion(node.Status.NodeInfo.KubeletVersion)
+		if !ok || !k8sAtLeast(major, minor, 38) {
+			return true
+		}
+	}
+	return false
+}
+
+// omitNodeHasNonWindows is true when any omitting Ready node is not
+// Windows. An empty operating system counts as non-Windows.
+func omitNodeHasNonWindows(list *corev1.NodeList) bool {
+	if list == nil {
 		return false
 	}
-	return k8sAtLeast(major, minor, 36)
+	for i := range list.Items {
+		node := &list.Items[i]
+		if !omittingReadyNode(node) {
+			continue
+		}
+		osName := strings.ToLower(strings.TrimSpace(node.Status.NodeInfo.OperatingSystem))
+		if osName != "windows" {
+			return true
+		}
+	}
+	return false
+}
+
+func omittingReadyNode(node *corev1.Node) bool {
+	if !nodeReady(node) {
+		return false
+	}
+	feats := node.Status.DeclaredFeatures
+	if len(feats) == 0 {
+		return false
+	}
+	return !containsString(feats, FeatureInPlacePodLevelResources)
 }
 
 func nodeReady(node *corev1.Node) bool {

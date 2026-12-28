@@ -1272,6 +1272,11 @@ func (in *UpdateStrategy) DeepCopyInto(out *UpdateStrategy) {
 		*out = new(bool)
 		**out = **in
 	}
+	if in.AllowResizePreemption != nil {
+		in, out := &in.AllowResizePreemption, &out.AllowResizePreemption
+		*out = new(bool)
+		**out = **in
+	}
 	if in.Schedule != nil {
 		in, out := &in.Schedule, &out.Schedule
 		*out = new(ResizeSchedule)

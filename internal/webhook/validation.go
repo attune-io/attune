@@ -74,6 +74,39 @@ type metricsTenancy struct {
 
 const sloNonPrometheusWarning = "sloGuardrails are not evaluated for a Datadog or CloudWatch metrics source; use Prometheus"
 
+const allowResizePreemptionWarning = "allowResizePreemption is true: a Deferred request increase can evict lower-priority pods on the same node"
+
+// allowResizePreemptionAdmissionWarning fires when the effective value is
+// true. An explicit true on the policy does not list defaults. A nil field
+// merges AttuneDefaults the same way the controller does. An explicit false
+// does not warn. The defaults object warns on its own admission.
+func allowResizePreemptionAdmissionWarning(ctx context.Context, v *AttunePolicyValidator, policy *attunev1alpha1.AttunePolicy) string {
+	if policy == nil {
+		return ""
+	}
+	if pkgdefaults.AllowResizePreemption(policy.Spec.UpdateStrategy) {
+		return allowResizePreemptionWarning
+	}
+	if policy.Spec.UpdateStrategy != nil && policy.Spec.UpdateStrategy.AllowResizePreemption != nil {
+		return ""
+	}
+	if v == nil {
+		return ""
+	}
+	reader := v.defaultsReader()
+	if reader == nil {
+		return ""
+	}
+	merged, err := combinedDefaults(ctx, reader, policy.Namespace)
+	if err != nil || merged == nil {
+		return ""
+	}
+	if pkgdefaults.AllowResizePreemption(merged.Spec.UpdateStrategy) {
+		return allowResizePreemptionWarning
+	}
+	return ""
+}
+
 func nonPrometheusSLOWarning(ms *attunev1alpha1.MetricsSource, guardrails []attunev1alpha1.SLOGuardrail) admission.Warnings {
 	if len(guardrails) == 0 || ms == nil {
 		return nil
@@ -147,6 +180,9 @@ func (v *AttunePolicyValidator) validate(ctx context.Context, old, policy *attun
 	us := policy.Spec.UpdateStrategy
 	if us == nil {
 		us = &attunev1alpha1.UpdateStrategy{}
+	}
+	if warn := allowResizePreemptionAdmissionWarning(ctx, v, policy); warn != "" {
+		warnings = append(warnings, warn)
 	}
 
 	// Validate shared ResourceConfig fields (overhead, burstSensitivity,

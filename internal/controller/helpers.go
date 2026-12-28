@@ -969,11 +969,13 @@ const maxBlockedPodNames = 5
 
 // resizeBlockerSummary aggregates Deferred/Infeasible pods for status and metrics.
 type resizeBlockerSummary struct {
-	DeferredCount   int
-	InfeasibleCount int
-	DeferredNames   []string
-	InfeasibleNames []string
-	DeferredAges    []time.Duration
+	DeferredCount      int
+	InfeasibleCount    int
+	DeferredNames      []string
+	InfeasibleNames    []string
+	DeferredAges       []time.Duration
+	DeferredPriorities []int32
+	SchedulerEvaluated bool
 }
 
 // summarizeResizeBlockers scans discovered pods for kubelet Deferred/Infeasible
@@ -995,6 +997,16 @@ func summarizeResizeBlockers(podsByWorkload map[string][]corev1.Pod, now time.Ti
 					}
 					if since := resize.ResizeDeferredSince(pod); !since.IsZero() && now.After(since) {
 						s.DeferredAges = append(s.DeferredAges, now.Sub(since))
+					}
+					if len(s.DeferredPriorities) == 0 {
+						prio := int32(0)
+						if pod.Spec.Priority != nil {
+							prio = *pod.Spec.Priority
+						}
+						s.DeferredPriorities = append(s.DeferredPriorities, prio)
+					}
+					if resize.SchedulerEvaluatedDeferred(pod) {
+						s.SchedulerEvaluated = true
 					}
 				}
 			}
@@ -1077,6 +1089,7 @@ func (r *AttunePolicyReconciler) setResizeBlockedCondition(policy *attunev1alpha
 			summary.InfeasibleCount, joinSampleNames(summary.InfeasibleNames),
 		)
 	}
+	message += r.preemptionDeferredSuffix(policy, summary)
 
 	meta.SetStatusCondition(&policy.Status.Conditions, metav1.Condition{
 		Type:               attunev1alpha1.ConditionResizeBlocked,
