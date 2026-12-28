@@ -128,7 +128,7 @@ func TestApplyResourcesToPodSpec_NoOpWhenEqual(t *testing.T) {
 			},
 		},
 	}
-	assert.False(t, applyResourcesToPodSpec(spec, desired, false, nil))
+	assert.False(t, applyResourcesToPodSpec(spec, desired, false, nil, false))
 }
 
 func TestApplyResourcesToPodSpec_UpdatesContainer(t *testing.T) {
@@ -151,7 +151,7 @@ func TestApplyResourcesToPodSpec_UpdatesContainer(t *testing.T) {
 			},
 		},
 	}
-	assert.True(t, applyResourcesToPodSpec(spec, desired, false, nil))
+	assert.True(t, applyResourcesToPodSpec(spec, desired, false, nil, false))
 	assert.Equal(t, int64(200), spec.Containers[0].Resources.Requests.Cpu().MilliValue())
 }
 
@@ -189,7 +189,7 @@ func TestApplyResourcesToPodSpec_NativeSidecarInitContainer(t *testing.T) {
 			Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("99m")},
 		},
 	}
-	assert.True(t, applyResourcesToPodSpec(spec, desired, false, nil))
+	assert.True(t, applyResourcesToPodSpec(spec, desired, false, nil, false))
 	assert.Equal(t, int64(80), spec.InitContainers[0].Resources.Requests.Cpu().MilliValue())
 	assert.Equal(t, int64(10), spec.InitContainers[1].Resources.Requests.Cpu().MilliValue(),
 		"non-native init container must not be modified")
@@ -241,7 +241,7 @@ func TestApplyResourcesToPodSpec_RequestsOnlyKeepsLimitsAndNoOps(t *testing.T) {
 		},
 	}
 
-	assert.False(t, applyResourcesToPodSpec(spec, desired, false, nil),
+	assert.False(t, applyResourcesToPodSpec(spec, desired, false, nil, false),
 		"RequestsOnly with matching requests must not treat leftover limits as a change")
 	assert.Equal(t, int64(200), spec.Containers[0].Resources.Requests.Cpu().MilliValue())
 	assert.True(t, spec.Containers[0].Resources.Requests.Memory().Equal(resource.MustParse("256Mi")))
@@ -280,11 +280,52 @@ func TestRaiseTemplateEnvelope_LiveRaisedOntoTemplate(t *testing.T) {
 			corev1.ResourceMemory: mem128,
 		},
 	}
-	assert.True(t, raiseTemplateEnvelope(spec, live))
+	assert.True(t, raiseTemplateEnvelope(spec, live, false))
 	require.NotNil(t, spec.Resources)
 	assert.True(t, spec.Resources.Requests[corev1.ResourceCPU].Equal(cpu500),
 		"live envelope should raise to cover container sum, got %s", spec.Resources.Requests.Cpu().String())
 	assert.True(t, spec.Resources.Requests[corev1.ResourceMemory].Equal(mem256))
+}
+
+func TestRaiseTemplateEnvelope_FollowsAgreedLiveDown(t *testing.T) {
+	cpu300, err := resource.ParseQuantity("300m")
+	require.NoError(t, err)
+	cpu800, err := resource.ParseQuantity("800m")
+	require.NoError(t, err)
+	mem128, err := resource.ParseQuantity("128Mi")
+	require.NoError(t, err)
+	mem512, err := resource.ParseQuantity("512Mi")
+	require.NoError(t, err)
+
+	spec := &corev1.PodSpec{
+		Resources: &corev1.ResourceRequirements{
+			Requests: corev1.ResourceList{
+				corev1.ResourceCPU:    cpu800,
+				corev1.ResourceMemory: mem512,
+			},
+		},
+		Containers: []corev1.Container{{
+			Name: "app",
+			Resources: corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{
+					corev1.ResourceCPU:    cpu300,
+					corev1.ResourceMemory: mem128,
+				},
+			},
+		}},
+	}
+	live := &corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU:    cpu300,
+			corev1.ResourceMemory: mem128,
+		},
+	}
+	assert.False(t, raiseTemplateEnvelope(spec, live, false))
+	assert.True(t, spec.Resources.Requests[corev1.ResourceCPU].Equal(cpu800))
+	assert.True(t, raiseTemplateEnvelope(spec, live, true))
+	assert.True(t, spec.Resources.Requests[corev1.ResourceCPU].Equal(cpu300),
+		"agreed live envelope should lower template slack, got %s", spec.Resources.Requests.Cpu().String())
+	assert.True(t, spec.Resources.Requests[corev1.ResourceMemory].Equal(mem128))
 }
 
 func TestRaiseTemplateEnvelope_LiveNoneDoesNotInvent(t *testing.T) {
@@ -304,7 +345,7 @@ func TestRaiseTemplateEnvelope_LiveNoneDoesNotInvent(t *testing.T) {
 			},
 		}},
 	}
-	assert.False(t, raiseTemplateEnvelope(spec, nil))
+	assert.False(t, raiseTemplateEnvelope(spec, nil, false))
 	assert.Nil(t, spec.Resources, "must not invent a template envelope when live had none")
 }
 
@@ -638,7 +679,7 @@ func TestApplyResourcesToPodSpec_RequestsOnlyUpdatesRequestsKeepsLimits(t *testi
 		},
 	}
 
-	assert.True(t, applyResourcesToPodSpec(spec, desired, false, nil))
+	assert.True(t, applyResourcesToPodSpec(spec, desired, false, nil, false))
 	assert.Equal(t, int64(200), spec.Containers[0].Resources.Requests.Cpu().MilliValue())
 	assert.True(t, spec.Containers[0].Resources.Requests.Memory().Equal(resource.MustParse("256Mi")))
 	require.NotNil(t, spec.Containers[0].Resources.Limits)

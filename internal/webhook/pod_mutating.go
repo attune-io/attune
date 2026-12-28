@@ -198,15 +198,19 @@ func (h *PodMutatingHandler) Handle(ctx context.Context, req admission.Request) 
 	}
 
 	if pod.Spec.Resources != nil {
+		preEnvelope := pod.Spec.Resources.DeepCopy()
 		dec := resize.DecideCreateEnvelope(pod,
 			createPodRequestsOnly(policy, pod, corev1.ResourceCPU),
 			createPodRequestsOnly(policy, pod, corev1.ResourceMemory))
 		if dec.Skip {
 			return admission.Allowed(resize.EnvelopeSkipMessage)
 		}
+		// Baseline is the envelope before this admission raise.
+		resize.StampEnvelopeBaseline(pod, preEnvelope)
 		if dec.Raised != nil {
 			pod.Spec.Resources = dec.Raised
 		}
+		resize.StampEnvelopeLastWritten(pod, pod.Spec.Resources)
 	}
 
 	// Add audit annotations.

@@ -85,24 +85,33 @@ Before calling `UpdateResize`, the controller runs several safety checks:
    default. A pod with no `spec.resources` still uses `Status.QOSClass`
    for the current class.
 7. **Pod-level envelope**: If the pod already has `spec.resources`, Attune
-   never invents an envelope and never shrinks one. When in-place
-   pod-level resize is on, the same `UpdateResize` writes the container
-   target and a raised envelope. The request is the container aggregate
-   admission checks: app containers plus native sidecars, or, when
-   larger, each regular init plus the native sidecars declared before
-   it. A one-shot init is not added on top of the app containers. A
-   sidecar declared after an init is not part of that init's total.
-   The current pod-level request and `spec.overhead` are not part of
-   this sum. An existing limit covers the max of the current limit,
-   the needed request, and the max single container limit, and stays
-   at least the request.
+   never invents an envelope. When in-place pod-level resize is on, the
+   container `UpdateResize` writes the container target and a raised
+   envelope. That call does not shrink. A later `UpdateResize` returns
+   Attune-added slack down to `max(baseline, sum of container requests)`
+   after `ResizeApplyOutstanding` is clear. The baseline is the envelope
+   from before Attune's first raise on that pod. Pods that already exist
+   are backfilled from the live envelope and are not shrunk in that
+   reconcile. RequestsOnly does not change a Burstable limit. A Guaranteed
+   envelope moves the request and the limit together, or not at all. The
+   shrink never goes under the container sum or a single container limit.
+   The request used for a raise is the container aggregate admission
+   checks: app containers plus native sidecars, or, when larger, each
+   regular init plus the native sidecars declared before it. A one-shot
+   init is not added on top of the app containers. A sidecar declared
+   after an init is not part of that init's total. The current pod-level
+   request and `spec.overhead` are not part of this sum. An existing limit
+   covers the max of the current limit, the needed request, and the max
+   single container limit, and stays at least the request.
    When the field is present but in-place raise is off, a container
    increase that would exceed the current envelope is skipped. Under
    RequestsOnly plus Burstable, Attune skips rather than lift an
    existing envelope limit (user cap). Skips emit `ResizeSkipped` and
-   history reason `envelope_constraint`. CREATE initial sizing and
-   template persist use the same raise-to-cover helper so new pods and
-   workload templates keep a valid envelope.
+   history reason `envelope_constraint`. CREATE initial sizing stamps the
+   pre-raise envelope as the baseline, then applies the same raise-to-cover
+   helper. Template persist uses that helper too, and it may follow a live
+   envelope down only when every live pod with `spec.resources` has a
+   baseline and they agree.
 8. **Resize policy warning**: If the container has `resizePolicy` set to
    `RestartContainer`, the operator logs a warning but proceeds with the
    resize (the kubelet will restart the container).

@@ -183,6 +183,22 @@ func TestRunDoctorChecks_VersionAndDiscovery(t *testing.T) {
 		assert.False(t, policies.ok)
 		assert.Contains(t, policies.detail, "no AttunePolicies in scope")
 		assert.False(t, doctorFailed(results))
+		assert.Equal(t, "missing row", doctorNamed(results, "LimitedSwap").detail)
+	})
+
+	t.Run("pass 1.38 limited swap is informational", func(t *testing.T) {
+		t.Parallel()
+		results := runDoctorChecks(ctx, resizeDiscovery("1", "38", true), nil, nil, nil, nil)
+		require.Len(t, results, 7)
+		swap := doctorNamed(results, "LimitedSwap")
+		assert.True(t, swap.ok)
+		assert.False(t, swap.required)
+		assert.Contains(t, swap.detail, "LimitedSwap")
+		assert.NotContains(t, swap.detail, "node swap config")
+		preempt := doctorNamed(results, "Resize preemption")
+		assert.False(t, preempt.ok)
+		assert.False(t, preempt.required)
+		assert.False(t, doctorFailed(results))
 	})
 
 	t.Run("fail 1.31", func(t *testing.T) {

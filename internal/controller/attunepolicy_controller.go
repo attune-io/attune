@@ -806,6 +806,14 @@ func (r *AttunePolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			r.retuneHPAAfterResize(ctx, &policy, mode, history, recommendations, hpaList.Items, podsByWorkload)
 		}
 	}
+	var shrinkWaiting bool
+	if isResizeMode(mode) && r.inPlacePodLevelResources() && r.Clientset != nil {
+		shrinkPods := podsByWorkload
+		if !listPods {
+			shrinkPods, _ = r.listPodsForWorkloads(ctx, workloads)
+		}
+		shrinkWaiting = r.shrinkPodEnvelopes(ctx, &policy, shrinkPods)
+	}
 	// Template persistence after successful in-place resizes (this cycle and
 	// lagging retry for prior successes). Runs outside cooldown so a failed
 	// template patch can still be retried while resize is cooling down.
@@ -1034,6 +1042,11 @@ func (r *AttunePolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	// 10s query step or a remaining cooldown that is already under 1m.
 	if requeueAfter <= 0 {
 		requeueAfter = defaultCooldown
+	}
+	// A shrink blocked on ResizeApplyOutstanding is not a pod watch.
+	// One minute is the soonest follow-up. A shorter confirm wait stays.
+	if shrinkWaiting && requeueAfter > time.Minute {
+		requeueAfter = time.Minute
 	}
 	logger.Info("Reconciliation complete, requeueing", "requeueAfter", requeueAfter)
 	operatormetrics.ReconcileDuration.WithLabelValues("attunepolicy", policy.Namespace, policy.Name).Observe(time.Since(startTime).Seconds())

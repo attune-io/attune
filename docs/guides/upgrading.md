@@ -77,6 +77,23 @@ not evaluated. Attune cannot see scheduler profiles.
 Admission warns when the effective value is true: a Deferred request
 increase can evict lower-priority pods on the same node.
 
+## Pod envelope slack
+
+Attune can shrink pod-level `spec.resources` that it raised, back to the
+envelope from before that first raise, and never under the container sum.
+The first reconcile after an upgrade records the current envelope as the
+baseline and does not shrink in that cycle. Resize tracking cleanup does
+not delete the baseline.
+
+RequestsOnly does not change a Burstable envelope limit. A Guaranteed
+envelope moves the request and the limit together.
+
+On Kubernetes 1.38, a pod whose pod-level memory request equals its limit
+gets no swap for the pod or any container on nodes with `swapBehavior:
+LimitedSwap`. Guaranteed envelopes are that shape. Attune does not inspect
+node swap config. `kubectl attune doctor` prints an optional informational
+row on 1.38. It does not change the exit code.
+
 ## v0.1.39 to v0.1.40
 
 No CRD change. Existing policy YAML still applies.

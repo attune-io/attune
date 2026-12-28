@@ -198,6 +198,16 @@ var (
 		[]string{"namespace", "policy"},
 	)
 
+	// EnvelopeShrunkTotal counts shrink UpdateResize calls that lowered a
+	// pod-level CPU or memory request back toward the baseline floor.
+	EnvelopeShrunkTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "attune_envelope_shrunk_total",
+			Help: "Pod-level envelope requests lowered to the baseline floor",
+		},
+		[]string{"namespace", "policy", "resource"},
+	)
+
 	// PodsDeferred is the current count of pods with kubelet Deferred resize
 	// (PodResizePending reason Deferred) for a policy.
 	PodsDeferred = prometheus.NewGaugeVec(
@@ -446,6 +456,7 @@ func init() {
 		EvictionTotal,
 		InfeasibleSkippedTotal,
 		ResizePreemptionRefusedTotal,
+		EnvelopeShrunkTotal,
 		PodsDeferred,
 		PodsInfeasible,
 		DeferredAgeSeconds,

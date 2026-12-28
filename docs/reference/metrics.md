@@ -190,6 +190,22 @@ Deferred condition by putting the request back.
 sum by (namespace, policy) (rate(attune_resize_preemption_refused_total[15m]))
 ```
 
+### attune_envelope_shrunk_total
+
+Counter: pod-level CPU or memory requests lowered by a later `/resize`
+back to `max(baseline, sum of container requests)`. One increment per
+resource that decreased. A baseline backfill does not increment it.
+
+| Label | Description |
+|-------|-------------|
+| `namespace` | Policy namespace |
+| `policy` | Policy name |
+| `resource` | `cpu` or `memory` |
+
+```promql
+sum by (namespace, policy, resource) (rate(attune_envelope_shrunk_total[15m]))
+```
+
 ### attune_pods_deferred
 
 Gauge: pods currently Deferred by the kubelet for in-place resize

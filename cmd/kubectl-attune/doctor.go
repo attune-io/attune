@@ -304,6 +304,9 @@ func runDoctorChecksFull(ctx context.Context, disc discovery.DiscoveryInterface,
 			detail: detail,
 		})
 		results = append(results, doctorResizePreemptionResult(caps, discErr))
+		if row, ok := doctorLimitedSwapResult(caps, discErr); ok {
+			results = append(results, row)
+		}
 		results = append(results, attunePolicyDoctorResult(objects, listErr))
 		return results
 	}
@@ -336,6 +339,9 @@ func runDoctorChecksFull(ctx context.Context, disc discovery.DiscoveryInterface,
 			name: "Prometheus", required: false, detail: strings.Join(failed, "; "),
 		})
 		results = append(results, doctorResizePreemptionResult(caps, discErr))
+		if row, ok := doctorLimitedSwapResult(caps, discErr); ok {
+			results = append(results, row)
+		}
 		results = append(results, attunePolicyDoctorResult(objects, listErr))
 		return results
 	}
@@ -360,8 +366,31 @@ func runDoctorChecksFull(ctx context.Context, disc discovery.DiscoveryInterface,
 		detail: detail,
 	})
 	results = append(results, doctorResizePreemptionResult(caps, discErr))
+	if row, ok := doctorLimitedSwapResult(caps, discErr); ok {
+		results = append(results, row)
+	}
 	results = append(results, attunePolicyDoctorResult(objects, listErr))
 	return results
+}
+
+func doctorLimitedSwapResult(caps *cluster.Capabilities, discErr error) (doctorResult, bool) {
+	if discErr != nil || !kubernetesAtLeast138(caps) {
+		return doctorResult{}, false
+	}
+	return doctorResult{
+		name: "LimitedSwap", required: false, ok: true,
+		detail: "a pod whose pod-level memory request equals its limit gets no swap for the pod or any container on nodes with swapBehavior LimitedSwap. Guaranteed envelopes are that shape. Attune does not inspect node swap.",
+	}, true
+}
+
+func kubernetesAtLeast138(caps *cluster.Capabilities) bool {
+	if caps == nil {
+		return false
+	}
+	if caps.Major > 1 {
+		return true
+	}
+	return caps.Major == 1 && caps.Minor >= 38
 }
 
 func doctorResizePreemptionResult(caps *cluster.Capabilities, discErr error) doctorResult {

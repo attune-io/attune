@@ -1239,6 +1239,7 @@ func printExplainCaps(ctx context.Context, dynClient dynamic.Interface, namespac
 		}
 		printEffectivePolicySummary(*item, effective, selected)
 		printResizePreemptionNote(effective, caps)
+		printLimitedSwapNote(caps)
 		printReadyFailureWarnings([]unstructured.Unstructured{*item})
 		return
 	}
@@ -1247,6 +1248,7 @@ func printExplainCaps(ctx context.Context, dynClient dynamic.Interface, namespac
 	printReadyFailureWarnings([]unstructured.Unstructured{*item})
 	printEffectivePolicySummary(*item, effective, selected)
 	printResizePreemptionNote(effective, caps)
+	printLimitedSwapNote(caps)
 	for _, r := range recs {
 		rec, ok := r.(map[string]interface{})
 		if !ok {
@@ -1359,6 +1361,13 @@ func printResizePreemptionNote(effective *attunev1alpha1.AttunePolicy, caps *clu
 		return
 	}
 	fmt.Println("Increases that the kubelet defers are reverted so other pods are not preempted.")
+}
+
+func printLimitedSwapNote(caps *cluster.Capabilities) {
+	if !kubernetesAtLeast138(caps) {
+		return
+	}
+	fmt.Println("A pod whose pod-level memory request equals its limit gets no swap for the pod or any container on nodes with swapBehavior LimitedSwap. Guaranteed envelopes are that shape. Attune does not inspect node swap.")
 }
 
 func printEffectivePolicySummary(item unstructured.Unstructured, effective *attunev1alpha1.AttunePolicy, selected selectedDefaults) {

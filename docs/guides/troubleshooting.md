@@ -1204,6 +1204,21 @@ an existing envelope limit (that limit is a user cap).
    `controlledValues: RequestsAndLimits` if the envelope limit should
    move with the recommendation.
 
+### Envelope did not shrink after a container decrease
+
+**Symptom**: A container request went down and `spec.resources` stayed
+at the higher pod-level request.
+
+**Cause**: The baseline was just written from the live envelope, so that
+reconcile does not shrink. A pod with `ResizeApplyOutstanding` waits
+about a minute and is not shrunk while the kubelet is still applying.
+An Infeasible pod is skipped. Slack is returned only above
+`max(baseline, sum of container requests)`.
+
+On Kubernetes 1.38, a Guaranteed pod-level memory envelope (request
+equals limit) gets no swap for the pod or any container when the node
+uses `swapBehavior: LimitedSwap`. Attune does not read node swap config.
+
 ### QoS class change blocked
 
 **Symptom**: Operator logs `Skipping resize: would change QoS class from

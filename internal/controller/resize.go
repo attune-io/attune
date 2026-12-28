@@ -1413,7 +1413,11 @@ func (r *AttunePolicyReconciler) resizeContainer(
 			oomStamp = raw
 		}
 	}
-	if reason, err := r.persistResizeAnnotations(ctx, pod, containerRec, policy.Name, workloadName, now, restartCount, oomStamp); err != nil {
+	trackCtx := ctx
+	if len(results) > 0 {
+		trackCtx = withAppliedEnvelope(ctx, results[0].AppliedPodResources)
+	}
+	if reason, err := r.persistResizeAnnotations(trackCtx, pod, containerRec, policy.Name, workloadName, now, restartCount, oomStamp); err != nil {
 		// Tracking was not written. Stamp the pre-resize envelope so
 		// this revert, or a later one if it fails, can put it back.
 		// An earlier container may already own the open window's snapshot.
@@ -1421,7 +1425,7 @@ func (r *AttunePolicyReconciler) resizeContainer(
 		ownsSnapshot := r.patchOriginalPodEnvelope(ctx, pod)
 		if revert(reason) {
 			// Revert did not land. One tracking write records the resize that is still applied.
-			if _, trackErr := r.writeResizeTracking(ctx, pod, containerRec, policy.Name, workloadName, now, restartCount, oomStamp); trackErr != nil {
+			if _, trackErr := r.writeResizeTracking(trackCtx, pod, containerRec, policy.Name, workloadName, now, restartCount, oomStamp); trackErr != nil {
 				logger.Error(trackErr, "Failed to write resize tracking after revert failed",
 					"pod", pod.Name, "reason", reason)
 			}
@@ -1599,6 +1603,9 @@ func (r *AttunePolicyReconciler) writeResizeTracking(
 			freshPod.Annotations[key] = oomStamp
 		}
 	}
+	// Baseline is the pre-resize envelope. Last-written is the envelope
+	// ResizePod returned, not a second RaiseToCover and not the resize body.
+	stampResizeEnvelopeAnnotations(freshPod, pod, beforeAnn, appliedEnvelopeFrom(ctx))
 
 	raw, err := resizeTrackingMergePatch(beforeAnn, beforeLabels, freshPod, clears)
 	if err != nil {

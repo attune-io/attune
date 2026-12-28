@@ -48,6 +48,7 @@ func TestResizeConfirmDefersTracking(t *testing.T) {
 		assert.Empty(t, history)
 		stored := preemptionPod(t, r, pod.Name)
 		assert.Empty(t, stored.Annotations[annotationResizedAt])
+		assert.Empty(t, stored.Annotations[resize.AnnotationEnvelopeBaseline])
 		entries, ok := decodeResizeConfirm(policy)
 		require.True(t, ok)
 		require.Len(t, entries, 1)
@@ -73,6 +74,8 @@ func TestResizeConfirmDefersTracking(t *testing.T) {
 		stored := preemptionPod(t, r, pod.Name)
 		assert.NotEmpty(t, stored.Annotations[annotationResizedAt])
 		assert.Equal(t, "500m", stored.Annotations[annotationOriginalCPUPrefix+"main"])
+		assert.Equal(t, "500m", stored.Annotations[resize.AnnotationEnvelopeBaselineCPURequest])
+		assert.Equal(t, "750m", stored.Annotations[resize.AnnotationEnvelopeLastCPURequest])
 		assert.Equal(t, 0, preemptionResizeUpdates(cs))
 		_, ok := decodeResizeConfirm(policy)
 		assert.True(t, ok)
@@ -98,6 +101,7 @@ func TestResizeConfirmDefersTracking(t *testing.T) {
 		assert.True(t, live.Spec.Resources.Requests.Cpu().Equal(resource.MustParse("500m")))
 		stored := preemptionPod(t, r, pod.Name)
 		assert.Empty(t, stored.Annotations[annotationResizedAt])
+		assert.Empty(t, stored.Annotations[resize.AnnotationEnvelopeBaseline])
 		assert.Equal(t, "750m", stored.Annotations[annotationPreemptionHoldCPU])
 		assert.Empty(t, policy.Annotations[annotationResizeConfirmPending])
 		assert.Equal(t, stamped, policy.Annotations[lastResizeAnnotation])
@@ -117,6 +121,7 @@ func TestResizeConfirmDefersTracking(t *testing.T) {
 		assert.Equal(t, stamped, policy.Annotations[lastResizeAnnotation])
 		stored := preemptionPod(t, r, pod.Name)
 		assert.Empty(t, stored.Annotations[annotationResizedAt])
+		assert.Empty(t, stored.Annotations[resize.AnnotationEnvelopeBaseline])
 	})
 }
 

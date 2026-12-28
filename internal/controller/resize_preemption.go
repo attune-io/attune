@@ -334,6 +334,7 @@ func (r *AttunePolicyReconciler) confirmResizeSuccess(
 ) error {
 	synth := syntheticConfirmPod(entry)
 	rec := attunev1alpha1.ContainerRecommendation{Name: entry.Container}
+	ctx = withAppliedEnvelope(ctx, entry.AppliedEnvelope)
 	_, err := r.writeResizeTracking(ctx, synth, rec, policy.Name, entry.Workload, metav1.NewTime(entry.ResizedAt), entry.RestartCount, entry.OOMStamp)
 	if err != nil {
 		return err
