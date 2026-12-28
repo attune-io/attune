@@ -207,6 +207,8 @@ func TestPodAllocatedRequestUpperBound_ContainerStatusWhenPodLevelEmpty(t *testi
 
 func TestPodAllocatedRequestUpperBound_InitDoesNotAddToApp(t *testing.T) {
 	t.Parallel()
+	specCPU, err := resource.ParseQuantity("10m")
+	require.NoError(t, err)
 	initCPU, err := resource.ParseQuantity("700m")
 	require.NoError(t, err)
 	appCPU, err := resource.ParseQuantity("200m")
@@ -215,13 +217,13 @@ func TestPodAllocatedRequestUpperBound_InitDoesNotAddToApp(t *testing.T) {
 		InitContainers: []corev1.Container{{
 			Name: "init",
 			Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
-				corev1.ResourceCPU: initCPU,
+				corev1.ResourceCPU: specCPU,
 			}},
 		}},
 		Containers: []corev1.Container{{
 			Name: "app",
 			Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
-				corev1.ResourceCPU: appCPU,
+				corev1.ResourceCPU: specCPU,
 			}},
 		}},
 	}}
@@ -235,6 +237,14 @@ func TestPodAllocatedRequestUpperBound_InitDoesNotAddToApp(t *testing.T) {
 	}}
 	cpu, _ := PodAllocatedRequestUpperBound(pod)
 	assert.Equal(t, int64(700), cpu)
+
+	sideCPU, err := resource.ParseQuantity("300m")
+	require.NoError(t, err)
+	always := corev1.ContainerRestartPolicyAlways
+	pod.Spec.InitContainers[0].RestartPolicy = &always
+	pod.Status.InitContainerStatuses[0].AllocatedResources = corev1.ResourceList{corev1.ResourceCPU: sideCPU}
+	cpu, _ = PodAllocatedRequestUpperBound(pod)
+	assert.Equal(t, int64(500), cpu)
 }
 
 // TestPlannedPod pins the shape the resize engine writes: the target merged
