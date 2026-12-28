@@ -246,7 +246,7 @@ func preemptionSubmitFixture(t *testing.T) (*AttunePolicyReconciler, *attunev1al
 	policy.Spec.UpdateStrategy.AutoRevert = boolPtr(false)
 	deploy := preemptionDeploy()
 	scheme := testScheme()
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(policy, deploy, pod).Build()
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(policy, deploy, pod).WithStatusSubresource(&attunev1alpha1.AttunePolicy{}).Build()
 	cs := kubefake.NewSimpleClientset(pod.DeepCopy())
 	r := NewAttunePolicyReconciler()
 	r.Client = c
@@ -331,7 +331,7 @@ func preemptionDeferredFixture(t *testing.T, alreadyRestored bool, policyName st
 	}
 	require.NoError(t, writeEntriesForTest(policy, []resizeConfirmEntry{entry}))
 	scheme := testScheme()
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(policy, pod).Build()
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(policy, pod).WithStatusSubresource(&attunev1alpha1.AttunePolicy{}).Build()
 	cs := kubefake.NewSimpleClientset(pod.DeepCopy())
 	r := NewAttunePolicyReconciler()
 	r.Client = c

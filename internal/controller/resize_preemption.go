@@ -409,8 +409,8 @@ func (r *AttunePolicyReconciler) reconcileResizeConfirm(
 		}
 		if !r.resizePreemptionRefusalApplies(ctx, policy, fresh) {
 			// Opt-in, PreemptNever, and a node that disables resize
-			// preemption do not revert. Keep the entry until the kubelet
-			// accepts the applied target, then record Success once.
+			// preemption do not revert. Success is only an exact target
+			// after Deferred clears. A settled mismatch is dropped.
 			deferred := resize.IsResizeDeferred(fresh)
 			if !deferred && requestMatchesTarget(fresh, entry) {
 				if r.recordConfirmSuccess(ctx, policy, fresh, entry, &history) {
@@ -420,10 +420,11 @@ func (r *AttunePolicyReconciler) reconcileResizeConfirm(
 				keep = append(keep, entry)
 				continue
 			}
-			if deferred || requestAboveOriginal(fresh, entry) {
+			if deferred || resize.ResizeApplyOutstanding(fresh) {
 				keep = append(keep, entry)
 				continue
 			}
+			r.stampPreRaiseBaseline(ctx, fresh, entry)
 			continue
 		}
 		if !requestAboveOriginal(fresh, entry) {
@@ -443,11 +444,15 @@ func (r *AttunePolicyReconciler) reconcileResizeConfirm(
 			keep = append(keep, entry)
 			continue
 		}
-		// InProgress is not a safe time to write. A request the kubelet is
-		// no longer deferring, and that is not the applied target, stays
-		// in place. Do not revert a grow the kubelet has accepted.
-		if !deferred {
+		// InProgress is not a safe time to write or to drop the guard.
+		// A settled request that is not the applied target is not reverted
+		// and is not kept: shrink must be able to run on a later reconcile.
+		if !deferred && resize.ResizeApplyOutstanding(fresh) {
 			keep = append(keep, entry)
+			continue
+		}
+		if !deferred {
+			r.stampPreRaiseBaseline(ctx, fresh, entry)
 			continue
 		}
 		restored, wrote, revErr := r.revertUnconfirmedGrow(ctx, entry, true)
@@ -519,7 +524,7 @@ func (r *AttunePolicyReconciler) recordConfirmSuccess(
 	entry resizeConfirmEntry,
 	history *[]attunev1alpha1.ResizeHistoryEntry,
 ) bool {
-	if !confirmTrackingPresent(fresh, entry.Container) {
+	if !confirmTrackingPresent(fresh, entry.Container, entry.ResizedAt) {
 		if err := r.writeConfirmTracking(ctx, policy, entry); err != nil {
 			log.FromContext(ctx).Error(err, "resize confirm success tracking failed", "pod", entry.Name)
 			return false
@@ -543,12 +548,31 @@ func (r *AttunePolicyReconciler) recordConfirmSuccess(
 	return true
 }
 
-func confirmTrackingPresent(pod *corev1.Pod, container string) bool {
-	if pod == nil || pod.Annotations == nil || pod.Annotations[annotationResizedAt] == "" {
+func confirmTrackingPresent(pod *corev1.Pod, container string, resizedAt time.Time) bool {
+	if pod == nil || pod.Annotations == nil || resizedAt.IsZero() {
+		return false
+	}
+	if pod.Annotations[annotationResizedAt] != resizedAt.UTC().Format(time.RFC3339) {
 		return false
 	}
 	return pod.Annotations[annotationOriginalCPUPrefix+container] != "" ||
 		pod.Annotations[annotationOriginalMemoryPrefix+container] != ""
+}
+
+// stampPreRaiseBaseline records the envelope from before this grow when the
+// pod has no baseline yet. The raised envelope must not become the floor
+// after a settled mismatch is dropped.
+func (r *AttunePolicyReconciler) stampPreRaiseBaseline(ctx context.Context, pod *corev1.Pod, entry resizeConfirmEntry) {
+	if r == nil || pod == nil || entry.PreRaise == nil {
+		return
+	}
+	if pod.Annotations[resize.AnnotationEnvelopeBaseline] != "" {
+		return
+	}
+	resize.StampEnvelopeBaseline(pod, entry.PreRaise)
+	if err := r.patchEnvelopeAnnotations(ctx, pod); err != nil {
+		log.FromContext(ctx).Error(err, "Failed to stamp pre-raise baseline before dropping resize confirm", "pod", pod.Name)
+	}
 }
 
 func (r *AttunePolicyReconciler) writeConfirmTracking(ctx context.Context, policy *attunev1alpha1.AttunePolicy, entry resizeConfirmEntry) error {
@@ -898,21 +922,43 @@ func mergeResizeConfirm(existing, added []resizeConfirmEntry) []resizeConfirmEnt
 }
 
 func (r *AttunePolicyReconciler) writeResizeConfirmEntries(ctx context.Context, policy *attunev1alpha1.AttunePolicy, entries []resizeConfirmEntry) error {
+	if policy == nil {
+		return fmt.Errorf("writing resize confirm: no policy")
+	}
 	if policy.Annotations == nil {
 		policy.Annotations = map[string]string{}
 	}
-	if len(entries) == 0 {
-		policy.Status.ResizeConfirmState = ""
-	} else {
+	var state string
+	if len(entries) > 0 {
 		encoded, err := json.Marshal(entries)
 		if err != nil {
 			return err
 		}
-		policy.Status.ResizeConfirmState = string(encoded)
-		// Keep the quantities until a live Get shows the annotation and the
-		// status field. The status update runs later in this reconcile.
+		state = string(encoded)
+		// Memory is the whole set until a live status Get shows it.
+		// A later cached status must not replace this record.
 		r.rememberConfirm(policy, entries)
 	}
+	policy.Status.ResizeConfirmState = state
+	if r.Client == nil {
+		return fmt.Errorf("writing resize confirm on %s/%s: no client", policy.Namespace, policy.Name)
+	}
+	// Status is the durable record. Do not patch the wake list until a
+	// live Get shows this JSON. A crash after the annotation and before
+	// status would otherwise drop the Deferred grow.
+	if err := r.writeConfirmStatus(ctx, policy); err != nil {
+		return fmt.Errorf("writing resize confirm status on %s/%s: %w", policy.Namespace, policy.Name, err)
+	}
+	reader := r.liveReader()
+	var got attunev1alpha1.AttunePolicy
+	if err := reader.Get(ctx, client.ObjectKeyFromObject(policy), &got); err != nil {
+		return fmt.Errorf("reading resize confirm status on %s/%s: %w", policy.Namespace, policy.Name, err)
+	}
+	if !confirmStatusStored(policy, &got) {
+		return fmt.Errorf("resize confirm status was not stored on %s/%s", policy.Namespace, policy.Name)
+	}
+	r.clearConfirmMemory(policy)
+
 	wakes := confirmWakes(entries)
 	var raw any
 	if len(wakes) == 0 {
@@ -926,9 +972,6 @@ func (r *AttunePolicyReconciler) writeResizeConfirmEntries(ctx context.Context, 
 		policy.Annotations[annotationResizeConfirmPending] = string(encoded)
 		raw = string(encoded)
 	}
-	if r.Client == nil {
-		return fmt.Errorf("writing resize confirm on %s/%s: no client", policy.Namespace, policy.Name)
-	}
 	payload, err := json.Marshal(map[string]any{
 		"metadata": map[string]any{
 			"annotations": map[string]any{annotationResizeConfirmPending: raw},
@@ -938,30 +981,50 @@ func (r *AttunePolicyReconciler) writeResizeConfirmEntries(ctx context.Context, 
 		return err
 	}
 	toPatch := policy.DeepCopy()
-	reader := r.liveReader()
 	var last error
 	for range 3 {
 		if err := r.Patch(ctx, toPatch, client.RawPatch(types.MergePatchType, payload)); err != nil {
 			last = err
 			continue
 		}
-		var got attunev1alpha1.AttunePolicy
-		if err := reader.Get(ctx, client.ObjectKeyFromObject(policy), &got); err != nil {
+		var stored attunev1alpha1.AttunePolicy
+		if err := reader.Get(ctx, client.ObjectKeyFromObject(policy), &stored); err != nil {
 			last = err
 			continue
 		}
-		if confirmAnnotationStored(policy, &got) {
-			// An empty keep is stored once the wake list is gone. A non-empty
-			// list stays in memory until status is visible on the live object.
-			if len(entries) == 0 || confirmStatusStored(policy, &got) {
-				r.clearConfirmMemory(policy)
-			}
+		if confirmAnnotationStored(policy, &stored) {
+			policy.ResourceVersion = stored.ResourceVersion
 			return nil
 		}
 		last = fmt.Errorf("resize confirm annotation was not stored on %s/%s", policy.Namespace, policy.Name)
 	}
 	if last == nil {
 		last = fmt.Errorf("resize confirm annotation was not stored on %s/%s", policy.Namespace, policy.Name)
+	}
+	return last
+}
+
+func (r *AttunePolicyReconciler) writeConfirmStatus(ctx context.Context, policy *attunev1alpha1.AttunePolicy) error {
+	state := policy.Status.ResizeConfirmState
+	var last error
+	for range 3 {
+		err := r.writeStatusKeepingSpec(ctx, policy)
+		if err == nil {
+			return nil
+		}
+		last = err
+		if !apierrors.IsConflict(err) {
+			return err
+		}
+		var fresh attunev1alpha1.AttunePolicy
+		if getErr := r.liveReader().Get(ctx, client.ObjectKeyFromObject(policy), &fresh); getErr != nil {
+			return getErr
+		}
+		policy.ResourceVersion = fresh.ResourceVersion
+		policy.Status.ResizeConfirmState = state
+	}
+	if last == nil {
+		last = fmt.Errorf("resize confirm status was not stored on %s/%s", policy.Namespace, policy.Name)
 	}
 	return last
 }
@@ -989,50 +1052,14 @@ func decodeResizeConfirm(policy *attunev1alpha1.AttunePolicy) ([]resizeConfirmEn
 }
 
 func loadConfirmEntries(r *AttunePolicyReconciler, policy *attunev1alpha1.AttunePolicy) ([]resizeConfirmEntry, bool) {
-	wakes, annOK := decodeConfirmWakes(policy)
-	if !annOK {
-		return nil, false
-	}
-	statusEntries := decodeConfirmStatus(policy)
+	// The wake annotation is not the record. A missing, edited, or
+	// unreadable list must not drop status or memory. Memory, when set,
+	// is the whole newer set. Status is the record after restart.
 	mem := confirmMemoryEntries(r, policy)
-	if len(wakes) == 0 && len(statusEntries) == 0 && len(mem) > 0 {
+	if len(mem) > 0 {
 		return cloneConfirmEntries(mem), true
 	}
-	byStatus := indexConfirmEntries(statusEntries)
-	byMem := indexConfirmEntries(mem)
-	var out []resizeConfirmEntry
-	seen := map[string]struct{}{}
-	for _, w := range wakes {
-		key := confirmEntryKey(w.Namespace, w.Name, w.UID, w.Container)
-		if _, ok := seen[key]; ok {
-			continue
-		}
-		trusted, ok := byStatus[key]
-		if !ok {
-			trusted, ok = byMem[key]
-		}
-		if !ok || w.UID != trusted.UID {
-			continue
-		}
-		seen[key] = struct{}{}
-		out = append(out, trusted)
-	}
-	return out, true
-}
-
-func decodeConfirmWakes(policy *attunev1alpha1.AttunePolicy) ([]resizeConfirmWake, bool) {
-	if policy == nil || policy.Annotations == nil {
-		return nil, true
-	}
-	raw := policy.Annotations[annotationResizeConfirmPending]
-	if raw == "" {
-		return nil, true
-	}
-	var wakes []resizeConfirmWake
-	if err := json.Unmarshal([]byte(raw), &wakes); err != nil {
-		return nil, false
-	}
-	return wakes, true
+	return cloneConfirmEntries(decodeConfirmStatus(policy)), true
 }
 
 func decodeConfirmStatus(policy *attunev1alpha1.AttunePolicy) []resizeConfirmEntry {
@@ -1055,18 +1082,6 @@ func confirmWakes(entries []resizeConfirmEntry) []resizeConfirmWake {
 			UID:       e.UID,
 			Container: e.Container,
 		})
-	}
-	return out
-}
-
-func confirmEntryKey(ns, name string, uid types.UID, container string) string {
-	return ns + "\x00" + name + "\x00" + string(uid) + "\x00" + container
-}
-
-func indexConfirmEntries(entries []resizeConfirmEntry) map[string]resizeConfirmEntry {
-	out := make(map[string]resizeConfirmEntry, len(entries))
-	for _, e := range entries {
-		out[confirmEntryKey(e.Namespace, e.Name, e.UID, e.Container)] = e
 	}
 	return out
 }
