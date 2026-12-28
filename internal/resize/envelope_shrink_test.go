@@ -142,4 +142,57 @@ func TestShrinkEnvelope(t *testing.T) {
 		require.NotNil(t, got)
 		assert.True(t, got.Requests.Cpu().Equal(cpu("400m")), "cpu limit 400m is the floor, got %s", got.Requests.Cpu().String())
 	})
+
+	t.Run("guaranteed does not rise to the baseline limit", func(t *testing.T) {
+		t.Parallel()
+		p := pod(env("800m", "512Mi", "800m", "512Mi"), "250m", corev1.PodQOSGuaranteed)
+		p.Spec.Containers[0].Resources.Limits = corev1.ResourceList{
+			corev1.ResourceCPU:    cpu("100m"),
+			corev1.ResourceMemory: mem("64Mi"),
+		}
+		got := ShrinkEnvelope(p, env("200m", "128Mi", "500m", "256Mi"), false, false)
+		require.NotNil(t, got)
+		assert.True(t, got.Requests.Cpu().Equal(cpu("250m")), "got %s", got.Requests.Cpu().String())
+		assert.True(t, got.Limits.Cpu().Equal(cpu("250m")), "got %s", got.Limits.Cpu().String())
+	})
+
+	t.Run("requests only skips a floor above the current limit", func(t *testing.T) {
+		t.Parallel()
+		got := ShrinkEnvelope(pod(env("800m", "512Mi", "150m", "1Gi"), "100m", corev1.PodQOSBurstable), env("200m", "128Mi", "", ""), true, true)
+		require.NotNil(t, got)
+		assert.True(t, got.Requests.Cpu().Equal(cpu("800m")), "got %s", got.Requests.Cpu().String())
+		assert.True(t, got.Limits.Cpu().Equal(cpu("150m")), "got %s", got.Limits.Cpu().String())
+		assert.True(t, got.Requests.Memory().Equal(mem("128Mi")))
+	})
+
+	t.Run("burstable requests and limits lowers the limit", func(t *testing.T) {
+		t.Parallel()
+		got := ShrinkEnvelope(pod(env("800m", "512Mi", "1", "1Gi"), "100m", corev1.PodQOSBurstable), env("200m", "512Mi", "300m", "1Gi"), false, false)
+		require.NotNil(t, got)
+		assert.True(t, got.Requests.Cpu().Equal(cpu("200m")), "got %s", got.Requests.Cpu().String())
+		assert.True(t, got.Limits.Cpu().Equal(cpu("300m")), "got %s", got.Limits.Cpu().String())
+		assert.True(t, got.Requests.Memory().Equal(mem("512Mi")))
+		assert.True(t, got.Limits.Memory().Equal(mem("1Gi")))
+	})
+
+	t.Run("guaranteed does not invent a missing limit", func(t *testing.T) {
+		t.Parallel()
+		p := pod(env("800m", "512Mi", "", "512Mi"), "100m", corev1.PodQOSGuaranteed)
+		p.Spec.Containers[0].Resources.Limits = corev1.ResourceList{
+			corev1.ResourceMemory: mem("64Mi"),
+		}
+		got := ShrinkEnvelope(p, env("200m", "128Mi", "", "128Mi"), false, false)
+		require.NotNil(t, got)
+		_, hasCPULim := got.Limits[corev1.ResourceCPU]
+		assert.False(t, hasCPULim)
+		assert.True(t, got.Requests.Cpu().Equal(cpu("800m")))
+		assert.True(t, got.Requests.Memory().Equal(mem("128Mi")))
+		assert.True(t, got.Limits.Memory().Equal(mem("128Mi")))
+	})
+
+	t.Run("nil when the result would change qos", func(t *testing.T) {
+		t.Parallel()
+		got := ShrinkEnvelope(pod(env("200m", "512Mi", "200m", "1Gi"), "100m", corev1.PodQOSBurstable), env("200m", "128Mi", "200m", "128Mi"), false, false)
+		assert.Nil(t, got)
+	})
 }

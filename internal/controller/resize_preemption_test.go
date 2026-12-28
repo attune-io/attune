@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -34,8 +35,16 @@ import (
 
 	attunev1alpha1 "github.com/attune-io/attune/api/v1alpha1"
 	"github.com/attune-io/attune/internal/cluster"
+	"github.com/attune-io/attune/internal/operatormetrics"
 	"github.com/attune-io/attune/internal/resize"
 )
+
+func preemptionQty(t *testing.T, raw string) resource.Quantity {
+	t.Helper()
+	q, err := resource.ParseQuantity(raw)
+	require.NoError(t, err)
+	return q
+}
 
 func TestResizeConfirmDefersTracking(t *testing.T) {
 	t.Parallel()
@@ -54,10 +63,10 @@ func TestResizeConfirmDefersTracking(t *testing.T) {
 		require.Len(t, entries, 1)
 		assert.Equal(t, 1, entries[0].Looks)
 		require.NotNil(t, entries[0].PreRaise)
-		assert.True(t, entries[0].PreRaise.Requests.Cpu().Equal(resource.MustParse("500m")))
+		assert.True(t, entries[0].PreRaise.Requests.Cpu().Equal(preemptionQty(t, "200m")))
 		live, err := cs.CoreV1().Pods(pod.Namespace).Get(context.Background(), pod.Name, metav1.GetOptions{})
 		require.NoError(t, err)
-		assert.True(t, live.Spec.Containers[0].Resources.Requests.Cpu().Equal(resource.MustParse("750m")))
+		assert.True(t, live.Spec.Containers[0].Resources.Requests.Cpu().Equal(preemptionQty(t, "800m")))
 	})
 
 	t.Run("success follow-up records the pre-resize request", func(t *testing.T) {
@@ -65,7 +74,7 @@ func TestResizeConfirmDefersTracking(t *testing.T) {
 		r, policy, pod, cs := preemptionSubmitFixture(t)
 		_, _ = r.executeResizes(context.Background(), policy, []client.Object{preemptionDeploy()}, preemptionRecs(), podMap("api-server", pod), nil, nil)
 		cs.ClearActions()
-		hist, confirmed := r.reconcileResizeConfirm(context.Background(), policy)
+		hist, confirmed := r.reconcileResizeConfirm(context.Background(), policy, []client.Object{preemptionDeploy()})
 		require.True(t, confirmed)
 		require.NotEmpty(t, hist)
 		for _, h := range hist {
@@ -73,9 +82,10 @@ func TestResizeConfirmDefersTracking(t *testing.T) {
 		}
 		stored := preemptionPod(t, r, pod.Name)
 		assert.NotEmpty(t, stored.Annotations[annotationResizedAt])
-		assert.Equal(t, "500m", stored.Annotations[annotationOriginalCPUPrefix+"main"])
-		assert.Equal(t, "500m", stored.Annotations[resize.AnnotationEnvelopeBaselineCPURequest])
-		assert.Equal(t, "750m", stored.Annotations[resize.AnnotationEnvelopeLastCPURequest])
+		assert.NotEmpty(t, policy.Annotations[lastResizeAnnotation])
+		assert.Equal(t, "400m", stored.Annotations[annotationOriginalCPUPrefix+"main"])
+		assert.Equal(t, "200m", stored.Annotations[resize.AnnotationEnvelopeBaselineCPURequest])
+		assert.Equal(t, "800m", stored.Annotations[resize.AnnotationEnvelopeLastCPURequest])
 		assert.Equal(t, 0, preemptionResizeUpdates(cs))
 		_, ok := decodeResizeConfirm(policy)
 		assert.True(t, ok)
@@ -84,36 +94,44 @@ func TestResizeConfirmDefersTracking(t *testing.T) {
 
 	t.Run("deferred follow-up restores the pre-raise envelope", func(t *testing.T) {
 		t.Parallel()
-		r, policy, pod := preemptionDeferredFixture(t, false)
+		r, policy, pod := preemptionDeferredFixture(t, false, "confirm-deferred")
 		require.True(t, r.allWorkloadsCooling(policy, []string{"api-server"}))
 		stamped := policy.Annotations[lastResizeAnnotation]
-		hist, confirmed := r.reconcileResizeConfirm(context.Background(), policy)
+		before := promtestutil.ToFloat64(operatormetrics.ResizePreemptionRefusedTotal.WithLabelValues(policy.Namespace, policy.Name))
+		hist, confirmed := r.reconcileResizeConfirm(context.Background(), policy, []client.Object{preemptionDeploy()})
 		assert.False(t, confirmed)
 		require.NotEmpty(t, hist)
 		for _, h := range hist {
+			if h.Resource != "cpu" {
+				continue
+			}
 			assert.Equal(t, attunev1alpha1.ResizeResultReverted, h.Result)
 			assert.Equal(t, reasonResizePreemptionRefused, h.Reason)
+			assert.Equal(t, "400m", h.From)
+			assert.Equal(t, "800m", h.To)
 		}
 		live, err := r.Clientset.CoreV1().Pods(pod.Namespace).Get(context.Background(), pod.Name, metav1.GetOptions{})
 		require.NoError(t, err)
-		assert.True(t, live.Spec.Containers[0].Resources.Requests.Cpu().Equal(resource.MustParse("500m")))
+		assert.True(t, live.Spec.Containers[0].Resources.Requests.Cpu().Equal(preemptionQty(t, "400m")))
 		require.NotNil(t, live.Spec.Resources)
-		assert.True(t, live.Spec.Resources.Requests.Cpu().Equal(resource.MustParse("500m")))
+		assert.True(t, live.Spec.Resources.Requests.Cpu().Equal(preemptionQty(t, "200m")))
 		stored := preemptionPod(t, r, pod.Name)
 		assert.Empty(t, stored.Annotations[annotationResizedAt])
 		assert.Empty(t, stored.Annotations[resize.AnnotationEnvelopeBaseline])
-		assert.Equal(t, "750m", stored.Annotations[annotationPreemptionHoldCPU])
+		assert.Equal(t, "800m", stored.Annotations[preemptionHoldKey(annotationPreemptionHoldCPUPrefix, "main")])
+		assert.Empty(t, stored.Annotations[preemptionHoldKey(annotationPreemptionHoldMemPrefix, "main")])
+		assert.Equal(t, before+1, promtestutil.ToFloat64(operatormetrics.ResizePreemptionRefusedTotal.WithLabelValues(policy.Namespace, policy.Name)))
 		assert.Empty(t, policy.Annotations[annotationResizeConfirmPending])
 		assert.Equal(t, stamped, policy.Annotations[lastResizeAnnotation])
 	})
 
 	t.Run("already restored drops the entry with no success", func(t *testing.T) {
 		t.Parallel()
-		r, policy, pod := preemptionDeferredFixture(t, true)
+		r, policy, pod := preemptionDeferredFixture(t, true, "confirm-restored")
 		cs := r.Clientset.(*kubefake.Clientset)
 		cs.ClearActions()
 		stamped := policy.Annotations[lastResizeAnnotation]
-		hist, confirmed := r.reconcileResizeConfirm(context.Background(), policy)
+		hist, confirmed := r.reconcileResizeConfirm(context.Background(), policy, []client.Object{preemptionDeploy()})
 		assert.False(t, confirmed)
 		assert.Empty(t, hist)
 		assert.Equal(t, 0, preemptionResizeUpdates(cs))
@@ -127,14 +145,14 @@ func TestResizeConfirmDefersTracking(t *testing.T) {
 
 func TestResizeConfirmRevertsWhileCooling(t *testing.T) {
 	t.Parallel()
-	r, policy, _ := preemptionDeferredFixture(t, false)
+	r, policy, _ := preemptionDeferredFixture(t, false, "confirm-cooling")
 	assert.False(t, autoRevertEnabled(policy.Spec.UpdateStrategy))
 	require.True(t, r.allWorkloadsCooling(policy, []string{"api-server"}))
-	_, confirmed := r.reconcileResizeConfirm(context.Background(), policy)
+	_, confirmed := r.reconcileResizeConfirm(context.Background(), policy, []client.Object{preemptionDeploy()})
 	assert.False(t, confirmed)
 	live, err := r.Clientset.CoreV1().Pods("default").Get(context.Background(), "api-server-abc-1", metav1.GetOptions{})
 	require.NoError(t, err)
-	assert.True(t, live.Spec.Resources.Requests.Cpu().Equal(resource.MustParse("500m")))
+	assert.True(t, live.Spec.Resources.Requests.Cpu().Equal(preemptionQty(t, "200m")))
 }
 
 func TestResizeConfirmRequeueIsTwoSeconds(t *testing.T) {
@@ -199,24 +217,24 @@ func TestPreemptionUpperBoundSkipsIncrease(t *testing.T) {
 func TestTrackingCleanupKeepsPreemptionHold(t *testing.T) {
 	t.Parallel()
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
-		annotationPreemptionHoldCPU:    "800m",
-		annotationPreemptionHoldMemory: "1Gi",
-		annotationResizedAt:            "2026-01-01T00:00:00Z",
+		preemptionHoldKey(annotationPreemptionHoldCPUPrefix, "main"): "800m",
+		preemptionHoldKey(annotationPreemptionHoldMemPrefix, "main"): "1Gi",
+		annotationResizedAt: "2026-01-01T00:00:00Z",
 	}}}
 	raw, err := trackingCleanupMergePatch(pod)
 	require.NoError(t, err)
-	assert.NotContains(t, string(raw), annotationPreemptionHoldCPU)
-	assert.NotContains(t, string(raw), annotationPreemptionHoldMemory)
+	assert.NotContains(t, string(raw), annotationPreemptionHoldCPUPrefix)
+	assert.NotContains(t, string(raw), annotationPreemptionHoldMemPrefix)
 	assert.Contains(t, string(raw), annotationResizedAt)
 }
 
 func preemptionSubmitFixture(t *testing.T) (*AttunePolicyReconciler, *attunev1alpha1.AttunePolicy, *corev1.Pod, *kubefake.Clientset) {
 	t.Helper()
-	pod := newResizePod("api-server", "500m", "512Mi", "1000m", "1Gi")
+	pod := newResizePod("api-server", "400m", "512Mi", "1000m", "1Gi")
 	pod.Spec.Resources = &corev1.ResourceRequirements{
 		Requests: corev1.ResourceList{
-			corev1.ResourceCPU:    resource.MustParse("500m"),
-			corev1.ResourceMemory: resource.MustParse("512Mi"),
+			corev1.ResourceCPU:    preemptionQty(t, "200m"),
+			corev1.ResourceMemory: preemptionQty(t, "512Mi"),
 		},
 		Limits: corev1.ResourceList{
 			corev1.ResourceCPU:    resource.MustParse("1000m"),
@@ -243,23 +261,23 @@ func preemptionSubmitFixture(t *testing.T) (*AttunePolicyReconciler, *attunev1al
 	return r, policy, pod, cs
 }
 
-func preemptionDeferredFixture(t *testing.T, alreadyRestored bool) (*AttunePolicyReconciler, *attunev1alpha1.AttunePolicy, *corev1.Pod) {
+func preemptionDeferredFixture(t *testing.T, alreadyRestored bool, policyName string) (*AttunePolicyReconciler, *attunev1alpha1.AttunePolicy, *corev1.Pod) {
 	t.Helper()
-	cpu := "750m"
-	envCPU := "750m"
+	cpu := "800m"
+	envCPU := "800m"
 	if alreadyRestored {
-		cpu = "500m"
-		envCPU = "500m"
+		cpu = "400m"
+		envCPU = "200m"
 	}
 	pod := newResizePod("api-server", cpu, "512Mi", "1000m", "1Gi")
 	pod.Spec.Resources = &corev1.ResourceRequirements{
 		Requests: corev1.ResourceList{
-			corev1.ResourceCPU:    resource.MustParse(envCPU),
-			corev1.ResourceMemory: resource.MustParse("512Mi"),
+			corev1.ResourceCPU:    preemptionQty(t, envCPU),
+			corev1.ResourceMemory: preemptionQty(t, "512Mi"),
 		},
 		Limits: corev1.ResourceList{
-			corev1.ResourceCPU:    resource.MustParse("1000m"),
-			corev1.ResourceMemory: resource.MustParse("1Gi"),
+			corev1.ResourceCPU:    preemptionQty(t, "1000m"),
+			corev1.ResourceMemory: preemptionQty(t, "1Gi"),
 		},
 	}
 	pod.Status.Conditions = append(pod.Status.Conditions, corev1.PodCondition{
@@ -267,7 +285,7 @@ func preemptionDeferredFixture(t *testing.T, alreadyRestored bool) (*AttunePolic
 		Status: corev1.ConditionTrue,
 		Reason: corev1.PodReasonDeferred,
 	})
-	policy := newTestPolicy("test-policy", "default")
+	policy := newTestPolicy(policyName, "default")
 	policy.Spec.UpdateStrategy.Type = attunev1alpha1.UpdateTypeAuto
 	policy.Spec.UpdateStrategy.AutoRevert = boolPtr(false)
 	policy.Annotations = map[string]string{
@@ -281,28 +299,28 @@ func preemptionDeferredFixture(t *testing.T, alreadyRestored bool) (*AttunePolic
 		Looks:     1,
 		Original: corev1.ResourceRequirements{
 			Requests: corev1.ResourceList{
-				corev1.ResourceCPU:    resource.MustParse("500m"),
-				corev1.ResourceMemory: resource.MustParse("512Mi"),
+				corev1.ResourceCPU:    preemptionQty(t, "400m"),
+				corev1.ResourceMemory: preemptionQty(t, "512Mi"),
 			},
 			Limits: corev1.ResourceList{
-				corev1.ResourceCPU:    resource.MustParse("1000m"),
-				corev1.ResourceMemory: resource.MustParse("1Gi"),
+				corev1.ResourceCPU:    preemptionQty(t, "1000m"),
+				corev1.ResourceMemory: preemptionQty(t, "1Gi"),
 			},
 		},
 		Target: corev1.ResourceRequirements{
 			Requests: corev1.ResourceList{
-				corev1.ResourceCPU:    resource.MustParse("750m"),
-				corev1.ResourceMemory: resource.MustParse("512Mi"),
+				corev1.ResourceCPU:    preemptionQty(t, "800m"),
+				corev1.ResourceMemory: preemptionQty(t, "512Mi"),
 			},
 			Limits: corev1.ResourceList{
-				corev1.ResourceCPU:    resource.MustParse("1000m"),
-				corev1.ResourceMemory: resource.MustParse("1Gi"),
+				corev1.ResourceCPU:    preemptionQty(t, "1000m"),
+				corev1.ResourceMemory: preemptionQty(t, "1Gi"),
 			},
 		},
 		PreRaise: &corev1.ResourceRequirements{
 			Requests: corev1.ResourceList{
-				corev1.ResourceCPU:    resource.MustParse("500m"),
-				corev1.ResourceMemory: resource.MustParse("512Mi"),
+				corev1.ResourceCPU:    preemptionQty(t, "200m"),
+				corev1.ResourceMemory: preemptionQty(t, "512Mi"),
 			},
 			Limits: corev1.ResourceList{
 				corev1.ResourceCPU:    resource.MustParse("1000m"),
@@ -329,7 +347,7 @@ func preemptionDeploy() client.Object {
 
 func preemptionRecs() []attunev1alpha1.WorkloadRecommendation {
 	return []attunev1alpha1.WorkloadRecommendation{
-		newResizeRecommendation("api-server", "500m", "512Mi", "1000m", "1Gi", "750m", "512Mi", "1000m", "1Gi"),
+		newResizeRecommendation("api-server", "400m", "512Mi", "1000m", "1Gi", "800m", "512Mi", "1000m", "1Gi"),
 	}
 }
 

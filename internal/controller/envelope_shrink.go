@@ -77,6 +77,14 @@ func (r *AttunePolicyReconciler) shrinkOneEnvelope(ctx context.Context, policy *
 	if resizeConfirmBlocksPod(policy, listed) {
 		return false
 	}
+	if resizeCycleSubmitted(ctx, listed) {
+		requestsOnlyCPU := resourceControlledRequestsOnly(policy, corev1.ResourceCPU)
+		requestsOnlyMem := resourceControlledRequestsOnly(policy, corev1.ResourceMemory)
+		if resize.ShrinkEnvelope(listed, baselineOrLive(listed), requestsOnlyCPU, requestsOnlyMem) != nil {
+			return true
+		}
+		return false
+	}
 	fresh, err := r.Clientset.CoreV1().Pods(listed.Namespace).Get(ctx, listed.Name, metav1.GetOptions{})
 	if err != nil || fresh == nil || fresh.Spec.Resources == nil {
 		return false
@@ -322,6 +330,28 @@ func resizeConfirmBlocksPod(policy *attunev1alpha1.AttunePolicy, pod *corev1.Pod
 		}
 	}
 	return false
+}
+
+func (r *AttunePolicyReconciler) stampBoostEnvelope(ctx context.Context, pre *corev1.Pod, results []resize.ResizeResult) {
+	if r == nil || r.Client == nil || pre == nil || len(results) == 0 {
+		return
+	}
+	// Stamp from the pod already in hand. A clientset Get here would sit
+	// between ResizePod and the refetch, and a failed refetch must stay
+	// the signal that the write landed but the follow-up read did not.
+	fresh := pre.DeepCopy()
+	before := map[string]string{}
+	for k, v := range fresh.Annotations {
+		before[k] = v
+	}
+	basis := pre.DeepCopy()
+	if results[0].PreRaisePodResources != nil {
+		basis.Spec.Resources = results[0].PreRaisePodResources.DeepCopy()
+	}
+	stampResizeEnvelopeAnnotations(fresh, basis, before, results[0].AppliedPodResources)
+	if err := r.patchEnvelopeAnnotations(ctx, fresh); err != nil {
+		log.FromContext(ctx).Error(err, "Failed to stamp boost envelope", "pod", pre.Name)
+	}
 }
 
 func stampResizeEnvelopeAnnotations(fresh, pre *corev1.Pod, before map[string]string, applied *corev1.ResourceRequirements) {

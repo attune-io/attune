@@ -174,6 +174,37 @@ func TestPodAllocatedRequestUpperBound(t *testing.T) {
 	assert.Equal(t, wantMem.Value(), mem)
 }
 
+func TestPodAllocatedRequestUpperBound_ContainerStatusWhenPodLevelEmpty(t *testing.T) {
+	t.Parallel()
+	specCPU, err := resource.ParseQuantity("100m")
+	require.NoError(t, err)
+	specMem, err := resource.ParseQuantity("32Mi")
+	require.NoError(t, err)
+	allocCPU, err := resource.ParseQuantity("900m")
+	require.NoError(t, err)
+	allocMem, err := resource.ParseQuantity("1Gi")
+	require.NoError(t, err)
+	pod := &corev1.Pod{Spec: corev1.PodSpec{
+		Containers: []corev1.Container{{
+			Name: "main",
+			Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
+				corev1.ResourceCPU:    specCPU,
+				corev1.ResourceMemory: specMem,
+			}},
+		}},
+	}}
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+		Name: "main",
+		AllocatedResources: corev1.ResourceList{
+			corev1.ResourceCPU:    allocCPU,
+			corev1.ResourceMemory: allocMem,
+		},
+	}}
+	cpu, mem := PodAllocatedRequestUpperBound(pod)
+	assert.Equal(t, int64(900), cpu)
+	assert.Equal(t, allocMem.Value(), mem)
+}
+
 // TestPlannedPod pins the shape the resize engine writes: the target merged
 // into the container (an omitted resource keeps its value) and, only for
 // in-place pod-level resize, the envelope raised to cover it.

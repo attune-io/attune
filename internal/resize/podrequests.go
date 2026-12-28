@@ -41,13 +41,13 @@ func PodRequestTotals(pod *corev1.Pod) (cpuMilli, memBytes int64) {
 	return reqs.Cpu().MilliValue(), reqs.Memory().Value()
 }
 
-// PodAllocatedRequestUpperBound is the max of PodRequestTotals and
-// status.allocatedResources for CPU and memory. A missing status field
-// is the spec total. Callers that are not refusing preemption stay on
-// PodRequestTotals.
+// PodAllocatedRequestUpperBound is the max of the spec total, pod-level
+// status.allocatedResources, and the sum of container allocatedResources.
+// A missing status field keeps the spec total. Callers that are not
+// refusing preemption stay on PodRequestTotals.
 func PodAllocatedRequestUpperBound(pod *corev1.Pod) (cpuMilli, memBytes int64) {
 	cpuMilli, memBytes = PodRequestTotals(pod)
-	if pod == nil || len(pod.Status.AllocatedResources) == 0 {
+	if pod == nil {
 		return cpuMilli, memBytes
 	}
 	if q, ok := pod.Status.AllocatedResources[corev1.ResourceCPU]; ok && q.MilliValue() > cpuMilli {
@@ -55,6 +55,34 @@ func PodAllocatedRequestUpperBound(pod *corev1.Pod) (cpuMilli, memBytes int64) {
 	}
 	if q, ok := pod.Status.AllocatedResources[corev1.ResourceMemory]; ok && q.Value() > memBytes {
 		memBytes = q.Value()
+	}
+	cCPU, cMem := containerAllocatedSum(pod)
+	if cCPU > cpuMilli {
+		cpuMilli = cCPU
+	}
+	if cMem > memBytes {
+		memBytes = cMem
+	}
+	return cpuMilli, memBytes
+}
+
+func containerAllocatedSum(pod *corev1.Pod) (cpuMilli, memBytes int64) {
+	if pod == nil {
+		return 0, 0
+	}
+	add := func(list corev1.ResourceList) {
+		if q, ok := list[corev1.ResourceCPU]; ok {
+			cpuMilli += q.MilliValue()
+		}
+		if q, ok := list[corev1.ResourceMemory]; ok {
+			memBytes += q.Value()
+		}
+	}
+	for i := range pod.Status.ContainerStatuses {
+		add(pod.Status.ContainerStatuses[i].AllocatedResources)
+	}
+	for i := range pod.Status.InitContainerStatuses {
+		add(pod.Status.InitContainerStatuses[i].AllocatedResources)
 	}
 	return cpuMilli, memBytes
 }

@@ -726,12 +726,15 @@ func (r *AttunePolicyReconciler) boostResizeAndRefetch(
 			}
 		}
 	}
-	if _, err := resizer.ResizePod(ctx, pod, containerName, target); err != nil {
+	results, err := resizer.ResizePod(ctx, pod, containerName, target)
+	if err != nil {
 		// Return the original pod (non-nil) so the caller knows this is a
 		// resize failure (continue to next container), not a re-fetch failure
 		// (break the loop). A nil pod signals an unrecoverable re-fetch error.
 		return pod, err
 	}
+	noteResizeSubmitted(ctx, pod)
+	r.stampBoostEnvelope(ctx, pod, results)
 	freshPod, err := r.Clientset.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("re-fetch after boost resize: %w", err)

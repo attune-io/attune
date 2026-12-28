@@ -237,9 +237,8 @@ func ShrinkEnvelope(pod *corev1.Pod, baseline *corev1.ResourceRequirements, requ
 			if !hasLim {
 				continue
 			}
-			if baseLim, ok := envelopeQuantity(baselineLimits(baseline), res); ok && desired.Cmp(baseLim) < 0 {
-				desired = qtyMax(desired, baseLim)
-			}
+			// The floor is the baseline request, not a Burstable limit that
+			// was left behind when the envelope became Guaranteed.
 			if maxCL, ok := maxContainerLimit(pod, res); ok && maxCL.Cmp(desired) > 0 {
 				desired = maxCL.DeepCopy()
 			}

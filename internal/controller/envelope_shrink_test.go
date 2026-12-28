@@ -37,6 +37,7 @@ func TestCreateEnvelopeBaselineNotLifted(t *testing.T) {
 	t.Parallel()
 	pod := envelopeSlackPod(t, "800m")
 	r, policy, cs := envelopeShrinkReconciler(t, pod)
+	assert.Equal(t, "800m", pod.Annotations[resize.AnnotationEnvelopeLastCPURequest])
 
 	assert.False(t, r.shrinkOneEnvelope(context.Background(), policy, pod))
 	live, err := cs.CoreV1().Pods(pod.Namespace).Get(context.Background(), pod.Name, metav1.GetOptions{})
@@ -79,6 +80,7 @@ func TestEnvelopeBaselineSurvivesTrackingCleanup(t *testing.T) {
 	var stored corev1.Pod
 	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Name: pod.Name, Namespace: pod.Namespace}, &stored))
 	assert.Equal(t, "200m", stored.Annotations[resize.AnnotationEnvelopeBaselineCPURequest])
+	assert.Equal(t, "800m", stored.Annotations[resize.AnnotationEnvelopeLastCPURequest])
 	assert.Empty(t, stored.Annotations[annotationResizedAt])
 	assert.Empty(t, stored.Annotations[annotationPolicy])
 

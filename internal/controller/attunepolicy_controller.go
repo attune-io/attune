@@ -451,6 +451,7 @@ func (r *AttunePolicyReconciler) failIfRolloutCRDMissing(ctx context.Context, po
 
 func (r *AttunePolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	startTime := r.now()
+	ctx = withResizeCycle(ctx)
 	logger := log.FromContext(ctx)
 
 	// Step 1: Fetch the AttunePolicy CR.
@@ -739,7 +740,7 @@ func (r *AttunePolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	// enqueue the policy. The pending annotation is the only record.
 	var confirmSucceeded bool
 	if r.Clientset != nil {
-		hist, ok := r.reconcileResizeConfirm(ctx, &policy)
+		hist, ok := r.reconcileResizeConfirm(ctx, &policy, workloads)
 		confirmSucceeded = ok
 		if len(hist) > 0 {
 			policy.Status.ResizeHistory = appendHistory(policy.Status.ResizeHistory, hist, maxHistoryEntries)
@@ -806,8 +807,12 @@ func (r *AttunePolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			r.retuneHPAAfterResize(ctx, &policy, mode, history, recommendations, hpaList.Items, podsByWorkload)
 		}
 	}
+	if err := resizeCycleErr(ctx); err != nil {
+		return ctrl.Result{}, fmt.Errorf("storing resize confirm: %w", err)
+	}
 	var shrinkWaiting bool
-	if isResizeMode(mode) && r.inPlacePodLevelResources() && r.Clientset != nil {
+	if isResizeMode(mode) && r.inPlacePodLevelResources() && r.Clientset != nil &&
+		r.applyNotFrozen(ctx, policy.Namespace, &applyFrozen, &freezeErr) {
 		shrinkPods := podsByWorkload
 		if !listPods {
 			shrinkPods, _ = r.listPodsForWorkloads(ctx, workloads)

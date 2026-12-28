@@ -36,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	attunev1alpha1 "github.com/attune-io/attune/api/v1alpha1"
+	"github.com/attune-io/attune/internal/resize"
 	"github.com/attune-io/attune/internal/safety"
 )
 
@@ -3252,4 +3253,74 @@ func TestApplyTemplatePersistence_FractionalPodLimitRaisedToContainerLimit(t *te
 	podLim := podSpec.Resources.Limits[corev1.ResourceMemory]
 	assert.GreaterOrEqual(t, podLim.Cmp(containerLim), 0,
 		"pod limit %s must cover container limit %s", podLim.String(), containerLim.String())
+}
+
+func TestLiveWorkloadEnvelope(t *testing.T) {
+	t.Parallel()
+	env := func(t *testing.T, cpu string) *corev1.ResourceRequirements {
+		t.Helper()
+		return &corev1.ResourceRequirements{Requests: corev1.ResourceList{
+			corev1.ResourceCPU:    parseQty(t, cpu),
+			corev1.ResourceMemory: parseQty(t, "128Mi"),
+		}}
+	}
+	pod := func(t *testing.T, name, cpu string, marked bool) *corev1.Pod {
+		t.Helper()
+		p := newTestPod(name, "default", map[string]string{"app": "api-server"})
+		p.Spec.Resources = env(t, cpu)
+		if marked {
+			if p.Annotations == nil {
+				p.Annotations = map[string]string{}
+			}
+			p.Annotations[resize.AnnotationEnvelopeBaseline] = "true"
+		}
+		return p
+	}
+	deploy := newTestDeployment("api-server", "default", map[string]string{"app": "api-server"})
+	newRec := func(t *testing.T, pods ...client.Object) *AttunePolicyReconciler {
+		t.Helper()
+		objs := append([]client.Object{deploy.DeepCopy()}, pods...)
+		r := NewAttunePolicyReconciler()
+		r.Scheme = testScheme()
+		r.Client = fake.NewClientBuilder().WithScheme(r.Scheme).WithObjects(objs...).Build()
+		return r
+	}
+
+	t.Run("agreed markers allow lower", func(t *testing.T) {
+		t.Parallel()
+		r := newRec(t, pod(t, "a", "200m", true), pod(t, "b", "200m", true))
+		got, allow, err := r.liveWorkloadEnvelope(context.Background(), deploy)
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		assert.True(t, allow)
+		assert.True(t, got.Requests.Cpu().Equal(parseQty(t, "200m")))
+	})
+	t.Run("missing marker", func(t *testing.T) {
+		t.Parallel()
+		r := newRec(t, pod(t, "a", "200m", true), pod(t, "b", "200m", false))
+		_, allow, err := r.liveWorkloadEnvelope(context.Background(), deploy)
+		require.NoError(t, err)
+		assert.False(t, allow)
+	})
+	t.Run("different requests", func(t *testing.T) {
+		t.Parallel()
+		r := newRec(t, pod(t, "a", "200m", true), pod(t, "b", "300m", true))
+		_, allow, err := r.liveWorkloadEnvelope(context.Background(), deploy)
+		require.NoError(t, err)
+		assert.False(t, allow)
+	})
+	t.Run("list error", func(t *testing.T) {
+		t.Parallel()
+		r := NewAttunePolicyReconciler()
+		r.Scheme = testScheme()
+		r.Client = fake.NewClientBuilder().WithScheme(r.Scheme).WithInterceptorFuncs(interceptor.Funcs{
+			List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+				return fmt.Errorf("list down")
+			},
+		}).Build()
+		got, allow, err := r.liveWorkloadEnvelope(context.Background(), deploy)
+		require.Error(t, err)
+		assert.False(t, allow)
+		assert.Nil(t, got)
+	})
 }

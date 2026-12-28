@@ -920,7 +920,9 @@ func (r *AttunePolicyReconciler) executeResizes(
 						if resizeHistoryReverted(entries) {
 							refundBudget(cpuIncrease, memIncrease)
 						}
-						continue
+						// One confirm owns the pod. A second container would
+						// raise the envelope again before the first Get.
+						break
 					}
 					if outcome == resizeOutcomeNone {
 						podHistory = append(podHistory, entries...)
@@ -980,6 +982,7 @@ func (r *AttunePolicyReconciler) executeResizes(
 	}
 	if err := r.storeResizeConfirmBatch(ctx, policy, confirmBatch); err != nil {
 		logger.Error(err, "Failed to store resize confirm entries")
+		noteConfirmStoreErr(ctx, err)
 	}
 
 	return totalResized, history
@@ -1039,7 +1042,7 @@ func (r *AttunePolicyReconciler) resizeContainer(
 	policy, pod, workload, workloadName := p.Policy, p.Pod, p.Workload, p.WorkloadName
 	containerRec, resizer, monitor, now := p.ContainerRec, p.Resizer, p.Monitor, p.Now
 	target := p.Target
-	if resizeConfirmBlocks(policy, pod, containerRec.Name) {
+	if resizeConfirmBlocks(policy, pod, p.Confirm) {
 		logger.V(1).Info("Skipping resize: preemption confirm is still pending",
 			"pod", pod.Name, "container", containerRec.Name)
 		return nil, resizeOutcomeNone
@@ -1232,6 +1235,9 @@ func (r *AttunePolicyReconciler) resizeContainer(
 
 	resizeStart := r.now()
 	results, err := resizer.ResizePod(ctx, pod, containerRec.Name, target)
+	if err == nil {
+		noteResizeSubmitted(ctx, pod)
+	}
 	if err != nil {
 		evictionFailReason := ""
 		if policy.Spec.UpdateStrategy.ResizeMethod == attunev1alpha1.ResizeMethodInPlaceOrRecreate && !p.SkipEviction {
