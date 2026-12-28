@@ -303,6 +303,11 @@ type AttunePolicyReconciler struct {
 	// stores them. Nil in tests that build the reconciler as a struct literal.
 	oomBumps *oomBumpPending
 
+	// confirmMemory keeps resize confirm entries until a live Get shows
+	// both the wake annotation and the status JSON. A failed annotation
+	// patch must not drop the only copy of a Deferred grow.
+	confirmMemory sync.Map
+
 	// quietClamp counts a held-floor clamp once per distinct floor and cap
 	// in this process. Nil until the first clamp. A restart counts that
 	// pair once more. eventDedup is the wrong tool: its 1h TTL would
@@ -1623,6 +1628,7 @@ func (r *AttunePolicyReconciler) forgetPolicyRuntimeState(namespace, name string
 		}
 	}
 	r.increaseRates.Delete(policyKey)
+	r.confirmMemory.Delete(policyKey)
 	r.lastBlockerRefresh.Delete(types.NamespacedName{Namespace: namespace, Name: name})
 	if r.oomBumps != nil {
 		r.oomBumps.ForgetPolicy(namespace, name)

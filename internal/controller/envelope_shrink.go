@@ -74,13 +74,16 @@ func (r *AttunePolicyReconciler) shrinkOneEnvelope(ctx context.Context, policy *
 	if listed == nil || listed.Name == "" {
 		return false
 	}
-	if resizeConfirmBlocksPod(policy, listed) {
+	if r.resizeConfirmBlocksPod(policy, listed) {
 		return false
 	}
-	if resizeCycleSubmitted(ctx, listed) {
+	if submitted := resizeCycleSubmittedPod(ctx, listed); submitted != nil {
 		requestsOnlyCPU := resourceControlledRequestsOnly(policy, corev1.ResourceCPU)
 		requestsOnlyMem := resourceControlledRequestsOnly(policy, corev1.ResourceMemory)
-		if resize.ShrinkEnvelope(listed, baselineOrLive(listed), requestsOnlyCPU, requestsOnlyMem) != nil {
+		// The listed pod is still the pre-resize object. Slack appears only
+		// on the spec this reconcile wrote, so the one-minute wait is decided
+		// from that copy. The shrink itself waits for a later reconcile.
+		if resize.ShrinkEnvelope(submitted, baselineOrLive(submitted), requestsOnlyCPU, requestsOnlyMem) != nil {
 			return true
 		}
 		return false
@@ -320,7 +323,15 @@ func (r *AttunePolicyReconciler) recordEnvelopeShrunk(ctx context.Context, polic
 }
 
 func resizeConfirmBlocksPod(policy *attunev1alpha1.AttunePolicy, pod *corev1.Pod) bool {
-	entries, ok := decodeResizeConfirm(policy)
+	return confirmBlocksPod(nil, policy, pod)
+}
+
+func (r *AttunePolicyReconciler) resizeConfirmBlocksPod(policy *attunev1alpha1.AttunePolicy, pod *corev1.Pod) bool {
+	return confirmBlocksPod(r, policy, pod)
+}
+
+func confirmBlocksPod(r *AttunePolicyReconciler, policy *attunev1alpha1.AttunePolicy, pod *corev1.Pod) bool {
+	entries, ok := loadConfirmEntries(r, policy)
 	if !ok || pod == nil {
 		return !ok
 	}

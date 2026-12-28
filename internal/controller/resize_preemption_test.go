@@ -107,8 +107,8 @@ func TestResizeConfirmDefersTracking(t *testing.T) {
 			}
 			assert.Equal(t, attunev1alpha1.ResizeResultReverted, h.Result)
 			assert.Equal(t, reasonResizePreemptionRefused, h.Reason)
-			assert.Equal(t, "400m", h.From)
-			assert.Equal(t, "800m", h.To)
+			assert.Equal(t, "800m", h.From)
+			assert.Equal(t, "400m", h.To)
 		}
 		live, err := r.Clientset.CoreV1().Pods(pod.Namespace).Get(context.Background(), pod.Name, metav1.GetOptions{})
 		require.NoError(t, err)
@@ -372,7 +372,17 @@ func writeEntriesForTest(policy *attunev1alpha1.AttunePolicy, entries []resizeCo
 	if policy.Annotations == nil {
 		policy.Annotations = map[string]string{}
 	}
-	raw, err := json.Marshal(entries)
+	if len(entries) == 0 {
+		delete(policy.Annotations, annotationResizeConfirmPending)
+		policy.Status.ResizeConfirmState = ""
+		return nil
+	}
+	full, err := json.Marshal(entries)
+	if err != nil {
+		return err
+	}
+	policy.Status.ResizeConfirmState = string(full)
+	raw, err := json.Marshal(confirmWakes(entries))
 	if err != nil {
 		return err
 	}

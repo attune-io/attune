@@ -54,10 +54,16 @@ const (
 // the pod is no longer Deferred or the request is back at the original.
 var errPreemptionNoWrite = errors.New("resize preemption confirm: do not write")
 
+// errConfirmDrop stops a conflict retry and drops the entry. The pod UID
+// changed between the confirm Get and the Get that would UpdateResize.
+var errConfirmDrop = errors.New("resize confirm: pod uid changed")
+
 type preemptionCtxKey struct{}
 
-// resizeConfirmEntry is one in-flight grow. The annotation is the only
-// wake-up: pod status does not enqueue the policy.
+// resizeConfirmEntry is one in-flight grow. Quantities live in policy
+// status and in confirmMemory. The annotation is only a wake-up list:
+// pod status does not enqueue the policy, and a policy editor can patch
+// metadata.
 type resizeConfirmEntry struct {
 	Namespace       string                       `json:"namespace"`
 	Name            string                       `json:"name"`
@@ -73,6 +79,15 @@ type resizeConfirmEntry struct {
 	ResizedAt       time.Time                    `json:"resizedAt"`
 	Looks           int                          `json:"looks"`
 	Refused         bool                         `json:"refused,omitempty"`
+}
+
+// resizeConfirmWake is the annotation JSON. Unknown fields, including
+// quantities and workload identity, are ignored.
+type resizeConfirmWake struct {
+	Namespace string    `json:"namespace"`
+	Name      string    `json:"name"`
+	UID       types.UID `json:"uid,omitempty"`
+	Container string    `json:"container"`
 }
 
 type resizeConfirmBatch struct {
@@ -156,6 +171,14 @@ func preemptionUpperBound(ctx context.Context, pod *corev1.Pod, node *corev1.Nod
 }
 
 func resizeConfirmBlocks(policy *attunev1alpha1.AttunePolicy, pod *corev1.Pod, batch *resizeConfirmBatch) bool {
+	return confirmBlocks(nil, policy, pod, batch)
+}
+
+func (r *AttunePolicyReconciler) resizeConfirmBlocks(policy *attunev1alpha1.AttunePolicy, pod *corev1.Pod, batch *resizeConfirmBatch) bool {
+	return confirmBlocks(r, policy, pod, batch)
+}
+
+func confirmBlocks(r *AttunePolicyReconciler, policy *attunev1alpha1.AttunePolicy, pod *corev1.Pod, batch *resizeConfirmBatch) bool {
 	if pod == nil {
 		return false
 	}
@@ -166,7 +189,7 @@ func resizeConfirmBlocks(policy *attunev1alpha1.AttunePolicy, pod *corev1.Pod, b
 			}
 		}
 	}
-	entries, ok := decodeResizeConfirm(policy)
+	entries, ok := loadConfirmEntries(r, policy)
 	if !ok {
 		return false
 	}
@@ -185,7 +208,7 @@ type resizeCycleKey struct{}
 type resizeCycleState struct {
 	mu         sync.Mutex
 	confirmErr error
-	submitted  map[string]struct{}
+	submitted  map[string]*corev1.Pod
 }
 
 func withResizeCycle(ctx context.Context) context.Context {
@@ -205,20 +228,43 @@ func noteResizeSubmitted(ctx context.Context, pod *corev1.Pod) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if st.submitted == nil {
-		st.submitted = map[string]struct{}{}
+		st.submitted = map[string]*corev1.Pod{}
 	}
-	st.submitted[pod.Namespace+"/"+pod.Name] = struct{}{}
+	st.submitted[pod.Namespace+"/"+pod.Name] = pod.DeepCopy()
 }
 
-func resizeCycleSubmitted(ctx context.Context, pod *corev1.Pod) bool {
+func resizeCycleSubmittedPod(ctx context.Context, pod *corev1.Pod) *corev1.Pod {
 	st := resizeCycleFrom(ctx)
 	if st == nil || pod == nil {
-		return false
+		return nil
 	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	_, ok := st.submitted[pod.Namespace+"/"+pod.Name]
-	return ok
+	return st.submitted[pod.Namespace+"/"+pod.Name]
+}
+
+// podAfterResize copies pod and overlays the container and envelope
+// UpdateResize just wrote. Callers pass that copy to noteResizeSubmitted
+// so a later shrink wait does not read the pre-resize object.
+func podAfterResize(pod *corev1.Pod, results []resize.ResizeResult) *corev1.Pod {
+	if pod == nil {
+		return nil
+	}
+	out := pod.DeepCopy()
+	for i := range results {
+		res := &results[i]
+		if res.Container != "" {
+			if c := findContainerByName(out, res.Container); c != nil {
+				if copied := res.AppliedContainer.DeepCopy(); copied != nil {
+					c.Resources = *copied
+				}
+			}
+		}
+		if res.AppliedPodResources != nil {
+			out.Spec.Resources = res.AppliedPodResources.DeepCopy()
+		}
+	}
+	return out
 }
 
 func noteConfirmStoreErr(ctx context.Context, err error) {
@@ -332,7 +378,7 @@ func (r *AttunePolicyReconciler) reconcileResizeConfirm(
 	workloads []client.Object,
 ) ([]attunev1alpha1.ResizeHistoryEntry, bool) {
 	logger := log.FromContext(ctx)
-	entries, ok := decodeResizeConfirm(policy)
+	entries, ok := loadConfirmEntries(r, policy)
 	if !ok {
 		logger.Info("resize confirm annotation is unreadable; waiting out the observation period")
 		return nil, false
@@ -362,17 +408,27 @@ func (r *AttunePolicyReconciler) reconcileResizeConfirm(
 			continue
 		}
 		if !r.resizePreemptionRefusalApplies(ctx, policy, fresh) {
-			if !resize.IsResizeDeferred(fresh) && requestMatchesTarget(fresh, entry) {
+			// Opt-in, PreemptNever, and a node that disables resize
+			// preemption do not revert. Keep the entry until the kubelet
+			// accepts the applied target, then record Success once.
+			deferred := resize.IsResizeDeferred(fresh)
+			if !deferred && requestMatchesTarget(fresh, entry) {
 				if r.recordConfirmSuccess(ctx, policy, fresh, entry, &history) {
 					confirmed = true
 					continue
 				}
 				keep = append(keep, entry)
+				continue
+			}
+			if deferred || requestAboveOriginal(fresh, entry) {
+				keep = append(keep, entry)
+				continue
 			}
 			continue
 		}
 		if !requestAboveOriginal(fresh, entry) {
-			if r.finishPreemptionEnvelope(ctx, entry) {
+			dropped, finErr := r.finishPreemptionEnvelope(ctx, entry)
+			if errors.Is(finErr, errConfirmDrop) || dropped {
 				continue
 			}
 			keep = append(keep, entry)
@@ -387,13 +443,17 @@ func (r *AttunePolicyReconciler) reconcileResizeConfirm(
 			keep = append(keep, entry)
 			continue
 		}
-		// InProgress is not a safe time to write. A Deferred clear during
-		// the retry also skips the write; the next reconcile decides.
-		if !deferred && resize.ResizeApplyOutstanding(fresh) {
+		// InProgress is not a safe time to write. A request the kubelet is
+		// no longer deferring, and that is not the applied target, stays
+		// in place. Do not revert a grow the kubelet has accepted.
+		if !deferred {
 			keep = append(keep, entry)
 			continue
 		}
-		restored, wrote, revErr := r.revertUnconfirmedGrow(ctx, entry, deferred)
+		restored, wrote, revErr := r.revertUnconfirmedGrow(ctx, entry, true)
+		if errors.Is(revErr, errConfirmDrop) {
+			continue
+		}
 		if revErr != nil {
 			logger.Error(revErr, "Failed to revert unconfirmed grow", "pod", entry.Name)
 			keep = append(keep, entry)
@@ -459,19 +519,44 @@ func (r *AttunePolicyReconciler) recordConfirmSuccess(
 	entry resizeConfirmEntry,
 	history *[]attunev1alpha1.ResizeHistoryEntry,
 ) bool {
-	if err := r.confirmResizeSuccess(ctx, policy, fresh, entry); err != nil {
-		log.FromContext(ctx).Error(err, "resize confirm success tracking failed", "pod", entry.Name)
-		return false
+	if !confirmTrackingPresent(fresh, entry.Container) {
+		if err := r.writeConfirmTracking(ctx, policy, entry); err != nil {
+			log.FromContext(ctx).Error(err, "resize confirm success tracking failed", "pod", entry.Name)
+			return false
+		}
 	}
-	*history = append(*history, preemptionSuccessHistory(metav1.NewTime(entry.ResizedAt), entry)...)
 	prev, prevWL := resizeStamp(policy, entry.Workload)
 	if err := r.markResizeTime(ctx, policy, entry.Workload); err != nil {
 		log.FromContext(ctx).Error(err, "Failed to stamp last-resize-time after resize confirm", "workload", entry.Workload)
 		restoreResizeStamp(policy, entry.Workload, prev, prevWL)
 		return false
 	}
+	*history = append(*history, preemptionSuccessHistory(metav1.NewTime(entry.ResizedAt), entry)...)
+	for _, res := range []string{"cpu", "memory"} {
+		operatormetrics.ResizeTotal.WithLabelValues(fresh.Namespace, entry.Workload, res, "success").Inc()
+	}
+	if r.Recorder != nil {
+		r.Recorder.Eventf(policy, nil, corev1.EventTypeNormal, "Resized", "resize",
+			"Resized %s/%s after the kubelet accepted the deferred check", entry.Workload, entry.Container)
+	}
 	r.startCanaryWatch(policy, entry.Name, entry.Workload)
 	return true
+}
+
+func confirmTrackingPresent(pod *corev1.Pod, container string) bool {
+	if pod == nil || pod.Annotations == nil || pod.Annotations[annotationResizedAt] == "" {
+		return false
+	}
+	return pod.Annotations[annotationOriginalCPUPrefix+container] != "" ||
+		pod.Annotations[annotationOriginalMemoryPrefix+container] != ""
+}
+
+func (r *AttunePolicyReconciler) writeConfirmTracking(ctx context.Context, policy *attunev1alpha1.AttunePolicy, entry resizeConfirmEntry) error {
+	synth := syntheticConfirmPod(entry)
+	rec := attunev1alpha1.ContainerRecommendation{Name: entry.Container}
+	ctx = withAppliedEnvelope(ctx, entry.AppliedEnvelope)
+	_, err := r.writeResizeTracking(ctx, synth, rec, policy.Name, entry.Workload, metav1.NewTime(entry.ResizedAt), entry.RestartCount, entry.OOMStamp)
+	return err
 }
 
 func resizeStamp(policy *attunev1alpha1.AttunePolicy, workload string) (string, string) {
@@ -499,29 +584,6 @@ func restoreAnn(anns map[string]string, key, prev string) {
 	anns[key] = prev
 }
 
-func (r *AttunePolicyReconciler) confirmResizeSuccess(
-	ctx context.Context,
-	policy *attunev1alpha1.AttunePolicy,
-	live *corev1.Pod,
-	entry resizeConfirmEntry,
-) error {
-	synth := syntheticConfirmPod(entry)
-	rec := attunev1alpha1.ContainerRecommendation{Name: entry.Container}
-	ctx = withAppliedEnvelope(ctx, entry.AppliedEnvelope)
-	_, err := r.writeResizeTracking(ctx, synth, rec, policy.Name, entry.Workload, metav1.NewTime(entry.ResizedAt), entry.RestartCount, entry.OOMStamp)
-	if err != nil {
-		return err
-	}
-	for _, res := range []string{"cpu", "memory"} {
-		operatormetrics.ResizeTotal.WithLabelValues(live.Namespace, entry.Workload, res, "success").Inc()
-	}
-	if r.Recorder != nil {
-		r.Recorder.Eventf(policy, nil, corev1.EventTypeNormal, "Resized", "resize",
-			"Resized %s/%s after the kubelet accepted the deferred check", entry.Workload, entry.Container)
-	}
-	return nil
-}
-
 func syntheticConfirmPod(entry resizeConfirmEntry) *corev1.Pod {
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -547,6 +609,9 @@ func (r *AttunePolicyReconciler) revertUnconfirmedGrow(ctx context.Context, entr
 		if getErr != nil {
 			return getErr
 		}
+		if fresh.UID != entry.UID {
+			return errConfirmDrop
+		}
 		if !requestAboveOriginal(fresh, entry) {
 			return errPreemptionNoWrite
 		}
@@ -565,6 +630,9 @@ func (r *AttunePolicyReconciler) revertUnconfirmedGrow(ctx context.Context, entr
 		_, updateErr := r.Clientset.CoreV1().Pods(entry.Namespace).UpdateResize(ctx, entry.Name, updated, metav1.UpdateOptions{})
 		return updateErr
 	})
+	if errors.Is(err, errConfirmDrop) {
+		return false, false, errConfirmDrop
+	}
 	if errors.Is(err, errPreemptionNoWrite) {
 		return false, false, nil
 	}
@@ -583,12 +651,15 @@ func (r *AttunePolicyReconciler) revertUnconfirmedGrow(ctx context.Context, entr
 // finishPreemptionEnvelope writes the saved envelope once the container
 // request is already back. It drops the confirm only after that write is
 // visible. It does not record Success.
-func (r *AttunePolicyReconciler) finishPreemptionEnvelope(ctx context.Context, entry resizeConfirmEntry) bool {
+func (r *AttunePolicyReconciler) finishPreemptionEnvelope(ctx context.Context, entry resizeConfirmEntry) (bool, error) {
 	var intended *corev1.ResourceRequirements
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		fresh, getErr := r.Clientset.CoreV1().Pods(entry.Namespace).Get(ctx, entry.Name, metav1.GetOptions{})
 		if getErr != nil {
 			return getErr
+		}
+		if fresh.UID != entry.UID {
+			return errConfirmDrop
 		}
 		if requestAboveOriginal(fresh, entry) {
 			return errPreemptionNoWrite
@@ -602,14 +673,20 @@ func (r *AttunePolicyReconciler) finishPreemptionEnvelope(ctx context.Context, e
 		_, updateErr := r.Clientset.CoreV1().Pods(entry.Namespace).UpdateResize(ctx, entry.Name, updated, metav1.UpdateOptions{})
 		return updateErr
 	})
+	if errors.Is(err, errConfirmDrop) {
+		return false, errConfirmDrop
+	}
 	if errors.Is(err, errPreemptionNoWrite) || err != nil {
-		return false
+		return false, nil
 	}
 	fresh, getErr := r.Clientset.CoreV1().Pods(entry.Namespace).Get(ctx, entry.Name, metav1.GetOptions{})
 	if getErr != nil {
-		return false
+		return false, nil
 	}
-	return !requestAboveOriginal(fresh, entry) && envelopeEqual(fresh.Spec.Resources, intended)
+	if fresh.UID != entry.UID {
+		return false, errConfirmDrop
+	}
+	return !requestAboveOriginal(fresh, entry) && envelopeEqual(fresh.Spec.Resources, intended), nil
 }
 
 func envelopeForPreemptionRevert(pod *corev1.Pod, entry resizeConfirmEntry) *corev1.ResourceRequirements {
@@ -621,7 +698,7 @@ func envelopeForPreemptionRevert(pod *corev1.Pod, entry resizeConfirmEntry) *cor
 		return base
 	}
 	snap := snapshotWithinPreRaise(pod.Annotations, base)
-	if snap == nil {
+	if snap == nil || !resize.EnvelopeCoversContainers(pod, snap) {
 		return base
 	}
 	return snap
@@ -794,7 +871,7 @@ func (r *AttunePolicyReconciler) storeResizeConfirmBatch(ctx context.Context, po
 	if len(added) == 0 {
 		return nil
 	}
-	existing, ok := decodeResizeConfirm(policy)
+	existing, ok := loadConfirmEntries(r, policy)
 	if !ok {
 		existing = nil
 	}
@@ -824,12 +901,25 @@ func (r *AttunePolicyReconciler) writeResizeConfirmEntries(ctx context.Context, 
 	if policy.Annotations == nil {
 		policy.Annotations = map[string]string{}
 	}
-	var raw any
 	if len(entries) == 0 {
+		policy.Status.ResizeConfirmState = ""
+	} else {
+		encoded, err := json.Marshal(entries)
+		if err != nil {
+			return err
+		}
+		policy.Status.ResizeConfirmState = string(encoded)
+		// Keep the quantities until a live Get shows the annotation and the
+		// status field. The status update runs later in this reconcile.
+		r.rememberConfirm(policy, entries)
+	}
+	wakes := confirmWakes(entries)
+	var raw any
+	if len(wakes) == 0 {
 		delete(policy.Annotations, annotationResizeConfirmPending)
 		raw = nil
 	} else {
-		encoded, err := json.Marshal(entries)
+		encoded, err := json.Marshal(wakes)
 		if err != nil {
 			return err
 		}
@@ -848,6 +938,7 @@ func (r *AttunePolicyReconciler) writeResizeConfirmEntries(ctx context.Context, 
 		return err
 	}
 	toPatch := policy.DeepCopy()
+	reader := r.liveReader()
 	var last error
 	for range 3 {
 		if err := r.Patch(ctx, toPatch, client.RawPatch(types.MergePatchType, payload)); err != nil {
@@ -855,11 +946,16 @@ func (r *AttunePolicyReconciler) writeResizeConfirmEntries(ctx context.Context, 
 			continue
 		}
 		var got attunev1alpha1.AttunePolicy
-		if err := r.Get(ctx, client.ObjectKeyFromObject(policy), &got); err != nil {
+		if err := reader.Get(ctx, client.ObjectKeyFromObject(policy), &got); err != nil {
 			last = err
 			continue
 		}
 		if confirmAnnotationStored(policy, &got) {
+			// An empty keep is stored once the wake list is gone. A non-empty
+			// list stays in memory until status is visible on the live object.
+			if len(entries) == 0 || confirmStatusStored(policy, &got) {
+				r.clearConfirmMemory(policy)
+			}
 			return nil
 		}
 		last = fmt.Errorf("resize confirm annotation was not stored on %s/%s", policy.Namespace, policy.Name)
@@ -874,6 +970,13 @@ func confirmAnnotationStored(want, got *attunev1alpha1.AttunePolicy) bool {
 	return confirmAnn(want, annotationResizeConfirmPending) == confirmAnn(got, annotationResizeConfirmPending)
 }
 
+func confirmStatusStored(want, got *attunev1alpha1.AttunePolicy) bool {
+	if want == nil || got == nil {
+		return false
+	}
+	return want.Status.ResizeConfirmState == got.Status.ResizeConfirmState
+}
+
 func confirmAnn(obj *attunev1alpha1.AttunePolicy, key string) string {
 	if obj == nil || obj.Annotations == nil {
 		return ""
@@ -882,6 +985,42 @@ func confirmAnn(obj *attunev1alpha1.AttunePolicy, key string) string {
 }
 
 func decodeResizeConfirm(policy *attunev1alpha1.AttunePolicy) ([]resizeConfirmEntry, bool) {
+	return loadConfirmEntries(nil, policy)
+}
+
+func loadConfirmEntries(r *AttunePolicyReconciler, policy *attunev1alpha1.AttunePolicy) ([]resizeConfirmEntry, bool) {
+	wakes, annOK := decodeConfirmWakes(policy)
+	if !annOK {
+		return nil, false
+	}
+	statusEntries := decodeConfirmStatus(policy)
+	mem := confirmMemoryEntries(r, policy)
+	if len(wakes) == 0 && len(statusEntries) == 0 && len(mem) > 0 {
+		return cloneConfirmEntries(mem), true
+	}
+	byStatus := indexConfirmEntries(statusEntries)
+	byMem := indexConfirmEntries(mem)
+	var out []resizeConfirmEntry
+	seen := map[string]struct{}{}
+	for _, w := range wakes {
+		key := confirmEntryKey(w.Namespace, w.Name, w.UID, w.Container)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		trusted, ok := byStatus[key]
+		if !ok {
+			trusted, ok = byMem[key]
+		}
+		if !ok || w.UID != trusted.UID {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, trusted)
+	}
+	return out, true
+}
+
+func decodeConfirmWakes(policy *attunev1alpha1.AttunePolicy) ([]resizeConfirmWake, bool) {
 	if policy == nil || policy.Annotations == nil {
 		return nil, true
 	}
@@ -889,11 +1028,88 @@ func decodeResizeConfirm(policy *attunev1alpha1.AttunePolicy) ([]resizeConfirmEn
 	if raw == "" {
 		return nil, true
 	}
-	var entries []resizeConfirmEntry
-	if err := json.Unmarshal([]byte(raw), &entries); err != nil {
+	var wakes []resizeConfirmWake
+	if err := json.Unmarshal([]byte(raw), &wakes); err != nil {
 		return nil, false
 	}
-	return entries, true
+	return wakes, true
+}
+
+func decodeConfirmStatus(policy *attunev1alpha1.AttunePolicy) []resizeConfirmEntry {
+	if policy == nil || policy.Status.ResizeConfirmState == "" {
+		return nil
+	}
+	var entries []resizeConfirmEntry
+	if err := json.Unmarshal([]byte(policy.Status.ResizeConfirmState), &entries); err != nil {
+		return nil
+	}
+	return entries
+}
+
+func confirmWakes(entries []resizeConfirmEntry) []resizeConfirmWake {
+	out := make([]resizeConfirmWake, 0, len(entries))
+	for _, e := range entries {
+		out = append(out, resizeConfirmWake{
+			Namespace: e.Namespace,
+			Name:      e.Name,
+			UID:       e.UID,
+			Container: e.Container,
+		})
+	}
+	return out
+}
+
+func confirmEntryKey(ns, name string, uid types.UID, container string) string {
+	return ns + "\x00" + name + "\x00" + string(uid) + "\x00" + container
+}
+
+func indexConfirmEntries(entries []resizeConfirmEntry) map[string]resizeConfirmEntry {
+	out := make(map[string]resizeConfirmEntry, len(entries))
+	for _, e := range entries {
+		out[confirmEntryKey(e.Namespace, e.Name, e.UID, e.Container)] = e
+	}
+	return out
+}
+
+func cloneConfirmEntries(in []resizeConfirmEntry) []resizeConfirmEntry {
+	if len(in) == 0 {
+		return nil
+	}
+	raw, err := json.Marshal(in)
+	if err != nil {
+		return append([]resizeConfirmEntry(nil), in...)
+	}
+	var out []resizeConfirmEntry
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return append([]resizeConfirmEntry(nil), in...)
+	}
+	return out
+}
+
+func confirmMemoryEntries(r *AttunePolicyReconciler, policy *attunev1alpha1.AttunePolicy) []resizeConfirmEntry {
+	if r == nil || policy == nil {
+		return nil
+	}
+	v, ok := r.confirmMemory.Load(policy.Namespace + "/" + policy.Name)
+	if !ok {
+		return nil
+	}
+	entries, _ := v.([]resizeConfirmEntry)
+	return entries
+}
+
+func (r *AttunePolicyReconciler) rememberConfirm(policy *attunev1alpha1.AttunePolicy, entries []resizeConfirmEntry) {
+	if r == nil || policy == nil {
+		return
+	}
+	r.confirmMemory.Store(policy.Namespace+"/"+policy.Name, cloneConfirmEntries(entries))
+}
+
+func (r *AttunePolicyReconciler) clearConfirmMemory(policy *attunev1alpha1.AttunePolicy) {
+	if r == nil || policy == nil {
+		return
+	}
+	r.confirmMemory.Delete(policy.Namespace + "/" + policy.Name)
 }
 
 func resizeConfirmFast(policy *attunev1alpha1.AttunePolicy) (fast, slow bool) {
@@ -999,8 +1215,8 @@ func resourceListEqualLocal(a, b corev1.ResourceList) bool {
 
 func preemptionRevertedHistory(now metav1.Time, entry resizeConfirmEntry) []attunev1alpha1.ResizeHistoryEntry {
 	return []attunev1alpha1.ResizeHistoryEntry{
-		preemptionHistoryRow(now, entry, "cpu", entry.Original.Requests, entry.Target.Requests, attunev1alpha1.ResizeResultReverted, reasonResizePreemptionRefused),
-		preemptionHistoryRow(now, entry, "memory", entry.Original.Requests, entry.Target.Requests, attunev1alpha1.ResizeResultReverted, reasonResizePreemptionRefused),
+		preemptionHistoryRow(now, entry, "cpu", entry.Target.Requests, entry.Original.Requests, attunev1alpha1.ResizeResultReverted, reasonResizePreemptionRefused),
+		preemptionHistoryRow(now, entry, "memory", entry.Target.Requests, entry.Original.Requests, attunev1alpha1.ResizeResultReverted, reasonResizePreemptionRefused),
 	}
 }
 

@@ -1103,6 +1103,12 @@ type AttunePolicyStatus struct {
 	// apply that replaces metadata.annotations on the policy.
 	// +optional
 	GitOpsPR *GitOpsPRStatus `json:"gitopsPR,omitempty"`
+
+	// ResizeConfirmState is controller-owned JSON for in-flight resize
+	// confirms. The annotation attune.io/resize-confirm-pending is only a
+	// wake-up list. Quantities in that annotation are ignored.
+	// +optional
+	ResizeConfirmState string `json:"resizeConfirmState,omitempty"`
 }
 
 // GitOpsPRStatus is the last export.pullRequest notification.

@@ -5028,6 +5028,12 @@ spec:
                   type: object
                 maxItems: 500
                 type: array
+              resizeConfirmState:
+                description: |-
+                  ResizeConfirmState is controller-owned JSON for in-flight resize
+                  confirms. The annotation attune.io/resize-confirm-pending is only a
+                  wake-up list. Quantities in that annotation are ignored.
+                type: string
               resizeHistory:
                 description: ResizeHistory records past resize operations.
                 items:

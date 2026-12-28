@@ -131,6 +131,16 @@ func DecideCreateEnvelope(pod *corev1.Pod, requestsOnlyCPU, requestsOnlyMem bool
 	return EnvelopeDecision{Raised: raised}
 }
 
+// EnvelopeCoversContainers reports whether env is at least the container
+// request sum and each container limit for CPU and memory. A nil envelope
+// does not cover the pod.
+func EnvelopeCoversContainers(pod *corev1.Pod, env *corev1.ResourceRequirements) bool {
+	if pod == nil || env == nil {
+		return false
+	}
+	return !containersExceedEnvelope(pod, env)
+}
+
 func containersExceedEnvelope(pod *corev1.Pod, env *corev1.ResourceRequirements) bool {
 	if pod == nil || env == nil {
 		return false

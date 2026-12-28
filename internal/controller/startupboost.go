@@ -733,7 +733,7 @@ func (r *AttunePolicyReconciler) boostResizeAndRefetch(
 		// (break the loop). A nil pod signals an unrecoverable re-fetch error.
 		return pod, err
 	}
-	noteResizeSubmitted(ctx, pod)
+	noteResizeSubmitted(ctx, podAfterResize(pod, results))
 	r.stampBoostEnvelope(ctx, pod, results)
 	freshPod, err := r.Clientset.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
 	if err != nil {
