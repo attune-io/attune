@@ -1042,7 +1042,7 @@ func (r *AttunePolicyReconciler) resizeContainer(
 	policy, pod, workload, workloadName := p.Policy, p.Pod, p.Workload, p.WorkloadName
 	containerRec, resizer, monitor, now := p.ContainerRec, p.Resizer, p.Monitor, p.Now
 	target := p.Target
-	if r.resizeConfirmBlocks(policy, pod, p.Confirm) {
+	if r.resizeConfirmBlocks(ctx, policy, pod, p.Confirm) {
 		logger.V(1).Info("Skipping resize: preemption confirm is still pending",
 			"pod", pod.Name, "container", containerRec.Name)
 		return nil, resizeOutcomeNone

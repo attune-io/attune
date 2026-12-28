@@ -131,15 +131,32 @@ func TestResizeConfirmDefersTracking(t *testing.T) {
 		cs := r.Clientset.(*kubefake.Clientset)
 		cs.ClearActions()
 		stamped := policy.Annotations[lastResizeAnnotation]
+		before := promtestutil.ToFloat64(operatormetrics.ResizePreemptionRefusedTotal.WithLabelValues(policy.Namespace, policy.Name))
 		hist, confirmed := r.reconcileResizeConfirm(context.Background(), policy, []client.Object{preemptionDeploy()})
 		assert.False(t, confirmed)
-		assert.Empty(t, hist)
+		require.NotEmpty(t, hist)
+		for _, h := range hist {
+			if h.Resource != "cpu" {
+				continue
+			}
+			assert.Equal(t, attunev1alpha1.ResizeResultReverted, h.Result)
+			assert.Equal(t, "800m", h.From)
+			assert.Equal(t, "400m", h.To)
+		}
 		assert.Equal(t, 0, preemptionResizeUpdates(cs))
 		assert.Empty(t, policy.Annotations[annotationResizeConfirmPending])
 		assert.Equal(t, stamped, policy.Annotations[lastResizeAnnotation])
+		assert.Equal(t, before+1, promtestutil.ToFloat64(operatormetrics.ResizePreemptionRefusedTotal.WithLabelValues(policy.Namespace, policy.Name)))
 		stored := preemptionPod(t, r, pod.Name)
 		assert.Empty(t, stored.Annotations[annotationResizedAt])
 		assert.Empty(t, stored.Annotations[resize.AnnotationEnvelopeBaseline])
+		var saved attunev1alpha1.AttunePolicy
+		require.NoError(t, r.Get(context.Background(), types.NamespacedName{Name: policy.Name, Namespace: policy.Namespace}, &saved))
+		assert.Equal(t, 1, revertedPairCount(saved.Status.ResizeHistory, "api-server"))
+		_, _ = r.reconcileResizeConfirm(context.Background(), &saved, []client.Object{preemptionDeploy()})
+		assert.Equal(t, before+1, promtestutil.ToFloat64(operatormetrics.ResizePreemptionRefusedTotal.WithLabelValues(policy.Namespace, policy.Name)))
+		require.NoError(t, r.Get(context.Background(), types.NamespacedName{Name: policy.Name, Namespace: policy.Namespace}, &saved))
+		assert.Equal(t, 1, revertedPairCount(saved.Status.ResizeHistory, "api-server"))
 	})
 }
 

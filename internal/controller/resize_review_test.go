@@ -280,9 +280,10 @@ func TestResizeConfirmDropsSettledPartialGrow(t *testing.T) {
 				policy.Spec.UpdateStrategy.AllowResizePreemption = boolPtr(true)
 			}
 			entry := reviewEntry(t, pod, "400m", "800m")
-			resize.StampEnvelopeBaseline(pod, entry.PreRaise)
+			entry.PreRaise.Requests[corev1.ResourceHugePagesPrefix+"2Mi"] = preemptionQty(t, "2Mi")
 			require.NoError(t, writeEntriesForTest(policy, []resizeConfirmEntry{entry}))
 			r, cs := reviewConfirmReconciler(t, policy, pod)
+			r.Client = mirrorBaselinePatchClient{Client: r.Client, cs: cs}
 			hist, confirmed := r.reconcileResizeConfirm(context.Background(), policy, []client.Object{preemptionDeploy()})
 			assert.False(t, confirmed)
 			assert.Empty(t, hist)
@@ -294,7 +295,7 @@ func TestResizeConfirmDropsSettledPartialGrow(t *testing.T) {
 			stored := preemptionPod(t, r, pod.Name)
 			assert.Empty(t, stored.Annotations[preemptionHoldKey(annotationPreemptionHoldCPUPrefix, "main")])
 			assert.Equal(t, "200m", stored.Annotations[resize.AnnotationEnvelopeBaselineCPURequest])
-			kept, ok := loadConfirmEntries(r, policy)
+			kept, ok := loadConfirmEntries(context.Background(), r, policy)
 			require.True(t, ok)
 			assert.Empty(t, kept)
 			if allow {
@@ -309,6 +310,81 @@ func TestResizeConfirmDropsSettledPartialGrow(t *testing.T) {
 			after, err := cs.CoreV1().Pods(pod.Namespace).Get(context.Background(), pod.Name, metav1.GetOptions{})
 			require.NoError(t, err)
 			assert.True(t, after.Spec.Resources.Requests.Cpu().Equal(preemptionQty(t, "700m")))
+		})
+	}
+}
+
+func TestResizeConfirmDropsOlderParsedBaseline(t *testing.T) {
+	t.Parallel()
+	for _, allow := range []bool{false, true} {
+		t.Run(fmt.Sprintf("allow=%t", allow), func(t *testing.T) {
+			t.Parallel()
+			pod := reviewGrowPod(t, "700m", "800m")
+			older := &corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{
+					corev1.ResourceCPU:    preemptionQty(t, "200m"),
+					corev1.ResourceMemory: preemptionQty(t, "512Mi"),
+				},
+				Limits: corev1.ResourceList{
+					corev1.ResourceCPU:    preemptionQty(t, "1000m"),
+					corev1.ResourceMemory: preemptionQty(t, "1Gi"),
+				},
+			}
+			resize.StampEnvelopeBaseline(pod, older)
+			policy := reviewPolicy("confirm-older-base")
+			if allow {
+				policy.Name = "confirm-older-base-allow"
+				policy.Spec.UpdateStrategy.AllowResizePreemption = boolPtr(true)
+			}
+			entry := reviewEntry(t, pod, "400m", "800m")
+			entry.PreRaise.Requests[corev1.ResourceCPU] = preemptionQty(t, "800m")
+			require.NoError(t, writeEntriesForTest(policy, []resizeConfirmEntry{entry}))
+			r, cs := reviewConfirmReconciler(t, policy, pod)
+			hist, confirmed := r.reconcileResizeConfirm(context.Background(), policy, []client.Object{preemptionDeploy()})
+			assert.False(t, confirmed)
+			assert.Empty(t, hist)
+			assert.Equal(t, 0, preemptionResizeUpdates(cs))
+			stored := preemptionPod(t, r, pod.Name)
+			assert.Empty(t, stored.Annotations[preemptionHoldKey(annotationPreemptionHoldCPUPrefix, "main")])
+			assert.Equal(t, "200m", stored.Annotations[resize.AnnotationEnvelopeBaselineCPURequest])
+			assert.NotEqual(t, "800m", stored.Annotations[resize.AnnotationEnvelopeBaselineCPURequest])
+			var saved attunev1alpha1.AttunePolicy
+			require.NoError(t, r.Get(context.Background(), types.NamespacedName{Name: policy.Name, Namespace: policy.Namespace}, &saved))
+			assert.Empty(t, decodeConfirmStatus(&saved))
+		})
+	}
+}
+
+func TestResizeConfirmStampUnseenKeepsEntry(t *testing.T) {
+	t.Parallel()
+	for _, allow := range []bool{false, true} {
+		t.Run(fmt.Sprintf("allow=%t", allow), func(t *testing.T) {
+			t.Parallel()
+			pod := reviewGrowPod(t, "700m", "800m")
+			policy := reviewPolicy("confirm-stamp-unseen")
+			if allow {
+				policy.Name = "confirm-stamp-unseen-allow"
+				policy.Spec.UpdateStrategy.AllowResizePreemption = boolPtr(true)
+			}
+			entry := reviewEntry(t, pod, "400m", "800m")
+			require.NoError(t, writeEntriesForTest(policy, []resizeConfirmEntry{entry}))
+			r, cs := reviewConfirmReconciler(t, policy, pod)
+			r.Client = ignorePodPatchClient{Client: r.Client}
+			hist, confirmed := r.reconcileResizeConfirm(context.Background(), policy, []client.Object{preemptionDeploy()})
+			assert.False(t, confirmed)
+			assert.Empty(t, hist)
+			assert.Equal(t, 0, preemptionResizeUpdates(cs))
+			stored := preemptionPod(t, r, pod.Name)
+			assert.Empty(t, stored.Annotations[preemptionHoldKey(annotationPreemptionHoldCPUPrefix, "main")])
+			assert.Empty(t, stored.Annotations[resize.AnnotationEnvelopeBaseline])
+			assert.NotEqual(t, "800m", stored.Annotations[resize.AnnotationEnvelopeBaselineCPURequest])
+			live, err := cs.CoreV1().Pods(pod.Namespace).Get(context.Background(), pod.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			assert.Empty(t, live.Annotations[resize.AnnotationEnvelopeBaseline])
+			var saved attunev1alpha1.AttunePolicy
+			require.NoError(t, r.Get(context.Background(), types.NamespacedName{Name: policy.Name, Namespace: policy.Namespace}, &saved))
+			kept := decodeConfirmStatus(&saved)
+			require.Len(t, kept, 1)
 		})
 	}
 }
@@ -363,7 +439,7 @@ func TestResizeConfirmKeepsSettledMismatchUntilBaseline(t *testing.T) {
 			blank := storedPolicy.DeepCopy()
 			blank.Status.ResizeConfirmState = ""
 			blank.Annotations = nil
-			again, ok := loadConfirmEntries(r, blank)
+			again, ok := loadConfirmEntries(context.Background(), r, blank)
 			require.True(t, ok)
 			require.Len(t, again, 1)
 		})
@@ -415,6 +491,88 @@ func TestResizeConfirmStatusFailureCountsSuccessOnce(t *testing.T) {
 	assert.Equal(t, memBefore+1, memNow)
 }
 
+func TestResizeConfirmStatusFailureCountsRevertOnce(t *testing.T) {
+	t.Parallel()
+	pod := reviewGrowPod(t, "800m", "800m")
+	reviewDeferred(pod)
+	policy := reviewPolicy("confirm-revert-once")
+	rate := preemptionQty(t, "1")
+	policy.Spec.UpdateStrategy.MaxCPUIncreasePerMinute = &rate
+	entry := reviewEntry(t, pod, "400m", "800m")
+	entry.Workload = "confirm-revert-once"
+	require.NoError(t, writeEntriesForTest(policy, []resizeConfirmEntry{entry}))
+	r, cs := reviewConfirmReconciler(t, policy, pod)
+	r.Client = &denyFirstStatusClient{Client: r.Client}
+	bucket := r.sharedIncreaseRateBucket(policy)
+	require.NotNil(t, bucket)
+	require.True(t, bucket.tryDraw(400, 0, r.now()))
+	assert.Equal(t, int64(600), bucket.cpu)
+	before := promtestutil.ToFloat64(operatormetrics.ResizePreemptionRefusedTotal.WithLabelValues(policy.Namespace, policy.Name))
+	_, _ = r.reconcileResizeConfirm(context.Background(), policy, []client.Object{preemptionDeploy()})
+	assert.Equal(t, 1, preemptionResizeUpdates(cs))
+	key := types.NamespacedName{Name: policy.Name, Namespace: policy.Namespace}
+	var stored attunev1alpha1.AttunePolicy
+	require.NoError(t, r.Get(context.Background(), key, &stored))
+	assert.Equal(t, 0, revertedPairCount(stored.Status.ResizeHistory, entry.Workload))
+	assert.Contains(t, stored.Status.ResizeConfirmState, entry.Name)
+	assert.Equal(t, before, promtestutil.ToFloat64(operatormetrics.ResizePreemptionRefusedTotal.WithLabelValues(policy.Namespace, policy.Name)))
+	assert.Equal(t, int64(600), bucket.cpu)
+
+	_, confirmed := r.reconcileResizeConfirm(context.Background(), &stored, []client.Object{preemptionDeploy()})
+	assert.False(t, confirmed)
+	require.NoError(t, r.Get(context.Background(), key, &stored))
+	assert.Equal(t, 1, revertedPairCount(stored.Status.ResizeHistory, entry.Workload))
+	assert.Equal(t, "800m", revertFrom(stored.Status.ResizeHistory, entry.Workload))
+	assert.Equal(t, "400m", revertTo(stored.Status.ResizeHistory, entry.Workload))
+	assert.Empty(t, stored.Status.ResizeConfirmState)
+	assert.Equal(t, before+1, promtestutil.ToFloat64(operatormetrics.ResizePreemptionRefusedTotal.WithLabelValues(policy.Namespace, policy.Name)))
+	assert.Equal(t, int64(1000), bucket.cpu)
+
+	_, _ = r.reconcileResizeConfirm(context.Background(), &stored, []client.Object{preemptionDeploy()})
+	require.NoError(t, r.Get(context.Background(), key, &stored))
+	assert.Equal(t, 1, revertedPairCount(stored.Status.ResizeHistory, entry.Workload))
+	assert.Equal(t, before+1, promtestutil.ToFloat64(operatormetrics.ResizePreemptionRefusedTotal.WithLabelValues(policy.Namespace, policy.Name)))
+	assert.Equal(t, int64(1000), bucket.cpu)
+}
+
+func revertFrom(hist []attunev1alpha1.ResizeHistoryEntry, workload string) string {
+	for _, h := range hist {
+		if h.Workload == workload && h.Resource == "cpu" && h.Result == attunev1alpha1.ResizeResultReverted {
+			return h.From
+		}
+	}
+	return ""
+}
+
+func revertTo(hist []attunev1alpha1.ResizeHistoryEntry, workload string) string {
+	for _, h := range hist {
+		if h.Workload == workload && h.Resource == "cpu" && h.Result == attunev1alpha1.ResizeResultReverted {
+			return h.To
+		}
+	}
+	return ""
+}
+
+func TestLiveGetFailureDoesNotRestoreStaleConfirm(t *testing.T) {
+	t.Parallel()
+	pod := reviewGrowPod(t, "800m", "800m")
+	reviewDeferred(pod)
+	policy := reviewPolicy("confirm-stale-cache")
+	require.NoError(t, writeEntriesForTest(policy, nil))
+	r, cs := reviewConfirmReconciler(t, policy, pod)
+	stale := policy.DeepCopy()
+	entry := reviewEntry(t, pod, "400m", "800m")
+	require.NoError(t, writeEntriesForTest(stale, []resizeConfirmEntry{entry}))
+	r.clearConfirmMemory(policy)
+	r.APIReader = failGetReader{}
+	_, _ = r.reconcileResizeConfirm(context.Background(), stale, []client.Object{preemptionDeploy()})
+	var saved attunev1alpha1.AttunePolicy
+	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Name: policy.Name, Namespace: policy.Namespace}, &saved))
+	assert.Empty(t, saved.Status.ResizeConfirmState)
+	assert.Empty(t, saved.Annotations[annotationResizeConfirmPending])
+	assert.Equal(t, 0, preemptionResizeUpdates(cs))
+}
+
 func TestResizeConfirmAnnotationFailureKeepsSuccessHistory(t *testing.T) {
 	t.Parallel()
 	pod := reviewGrowPod(t, "800m", "800m")
@@ -458,7 +616,7 @@ func TestConfirmMemoryStaysWhenLiveReadFails(t *testing.T) {
 	require.NoError(t, writeEntriesForTest(policy, []resizeConfirmEntry{entry}))
 	r, cs := reviewConfirmReconciler(t, policy, pod)
 	r.Client = denyConfirmAnnotationClient{Client: r.Client}
-	require.Error(t, r.writeResizeConfirmEntries(context.Background(), policy, []resizeConfirmEntry{entry}, nil))
+	require.Error(t, r.writeResizeConfirmEntries(context.Background(), policy, []resizeConfirmEntry{entry}, nil, nil))
 	_, ok := confirmMemoryRecord(r, policy)
 	require.True(t, ok, "memory stays after the wake-list patch fails")
 
@@ -466,7 +624,7 @@ func TestConfirmMemoryStaysWhenLiveReadFails(t *testing.T) {
 	stale := policy.DeepCopy()
 	stale.Status = attunev1alpha1.AttunePolicyStatus{}
 	stale.Annotations = nil
-	got, ok := loadConfirmEntries(r, stale)
+	got, ok := loadConfirmEntries(context.Background(), r, stale)
 	require.True(t, ok)
 	require.Len(t, got, 1)
 	assert.Equal(t, "main", got[0].Container)
@@ -481,6 +639,16 @@ func TestConfirmMemoryStaysWhenLiveReadFails(t *testing.T) {
 	r.releaseConfirmMemoryIfLive(context.Background(), policy)
 	_, ok = confirmMemoryRecord(r, policy)
 	assert.False(t, ok)
+}
+
+func revertedPairCount(hist []attunev1alpha1.ResizeHistoryEntry, workload string) int {
+	n := 0
+	for _, h := range hist {
+		if h.Workload == workload && h.Resource == "cpu" && h.Result == attunev1alpha1.ResizeResultReverted {
+			n++
+		}
+	}
+	return n
 }
 
 func successPairCount(hist []attunev1alpha1.ResizeHistoryEntry, workload string) (cpu, mem int) {
@@ -520,6 +688,52 @@ func confirmSuccessMetrics(namespace, workload string) (cpu, mem float64) {
 	cpu = promtestutil.ToFloat64(operatormetrics.ResizeTotal.WithLabelValues(namespace, workload, "cpu", "success"))
 	mem = promtestutil.ToFloat64(operatormetrics.ResizeTotal.WithLabelValues(namespace, workload, "memory", "success"))
 	return cpu, mem
+}
+
+type mirrorBaselinePatchClient struct {
+	client.Client
+	cs *kubefake.Clientset
+}
+
+func (c mirrorBaselinePatchClient) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+	if err := c.Client.Patch(ctx, obj, patch, opts...); err != nil {
+		return err
+	}
+	pod, ok := obj.(*corev1.Pod)
+	if !ok || c.cs == nil || pod.Annotations[resize.AnnotationEnvelopeBaseline] == "" {
+		return nil
+	}
+	live, err := c.cs.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
+	if err != nil {
+		return nil
+	}
+	if live.Annotations == nil {
+		live.Annotations = map[string]string{}
+	}
+	for _, key := range []string{
+		resize.AnnotationEnvelopeBaseline,
+		resize.AnnotationEnvelopeBaselineCPURequest,
+		resize.AnnotationEnvelopeBaselineMemoryRequest,
+		resize.AnnotationEnvelopeBaselineCPULimit,
+		resize.AnnotationEnvelopeBaselineMemoryLimit,
+	} {
+		if pod.Annotations[key] != "" {
+			live.Annotations[key] = pod.Annotations[key]
+		}
+	}
+	_, _ = c.cs.CoreV1().Pods(pod.Namespace).Update(ctx, live, metav1.UpdateOptions{})
+	return nil
+}
+
+type ignorePodPatchClient struct {
+	client.Client
+}
+
+func (c ignorePodPatchClient) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+	if _, ok := obj.(*corev1.Pod); ok {
+		return nil
+	}
+	return c.Client.Patch(ctx, obj, patch, opts...)
 }
 
 type denyPodPatchClient struct {
@@ -1342,7 +1556,7 @@ func TestWriteResizeConfirmReadsLivePolicy(t *testing.T) {
 	r.Scheme = scheme
 	r.Clientset = kubefake.NewSimpleClientset(pod.DeepCopy())
 	r.Capabilities = &cluster.Capabilities{Major: 1, Minor: 38, SchedulerResizePreemption: true, InPlacePodLevelResources: true}
-	require.NoError(t, r.writeResizeConfirmEntries(context.Background(), policy, []resizeConfirmEntry{entry}, nil))
+	require.NoError(t, r.writeResizeConfirmEntries(context.Background(), policy, []resizeConfirmEntry{entry}, nil, nil))
 	var cached attunev1alpha1.AttunePolicy
 	key := types.NamespacedName{Name: policy.Name, Namespace: policy.Namespace}
 	require.NoError(t, stale.Get(context.Background(), key, &cached))
@@ -1422,7 +1636,7 @@ func TestConfirmMemoryRevertsAfterPatchFailure(t *testing.T) {
 	r.Scheme = scheme
 	r.Clientset = kubefake.NewSimpleClientset(pod.DeepCopy())
 	r.Capabilities = &cluster.Capabilities{Major: 1, Minor: 38, SchedulerResizePreemption: true, InPlacePodLevelResources: true}
-	require.Error(t, r.writeResizeConfirmEntries(context.Background(), policy, []resizeConfirmEntry{entry}, nil))
+	require.Error(t, r.writeResizeConfirmEntries(context.Background(), policy, []resizeConfirmEntry{entry}, nil, nil))
 
 	var reloaded attunev1alpha1.AttunePolicy
 	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Name: policy.Name, Namespace: policy.Namespace}, &reloaded))
@@ -1457,7 +1671,7 @@ func TestLoadConfirmPrefersMemory(t *testing.T) {
 	r := NewAttunePolicyReconciler()
 	r.rememberConfirm(policy, []resizeConfirmEntry{newer})
 	policy.Annotations[annotationResizeConfirmPending] = "{"
-	got, ok := loadConfirmEntries(r, policy)
+	got, ok := loadConfirmEntries(context.Background(), r, policy)
 	require.True(t, ok)
 	require.Len(t, got, 1)
 	assert.Equal(t, 5, got[0].Looks)
@@ -1465,7 +1679,7 @@ func TestLoadConfirmPrefersMemory(t *testing.T) {
 	assert.Equal(t, "main", got[0].Container)
 	r.clearConfirmMemory(policy)
 	policy.Annotations = nil
-	got, ok = loadConfirmEntries(r, policy)
+	got, ok = loadConfirmEntries(context.Background(), r, policy)
 	require.True(t, ok)
 	require.Len(t, got, 2)
 	assert.Equal(t, 1, got[0].Looks)

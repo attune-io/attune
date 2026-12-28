@@ -74,7 +74,7 @@ func (r *AttunePolicyReconciler) shrinkOneEnvelope(ctx context.Context, policy *
 	if listed == nil || listed.Name == "" {
 		return false
 	}
-	if r.resizeConfirmBlocksPod(policy, listed) {
+	if r.resizeConfirmBlocksPod(ctx, policy, listed) {
 		return false
 	}
 	if submitted := resizeCycleSubmittedPod(ctx, listed); submitted != nil {
@@ -323,15 +323,15 @@ func (r *AttunePolicyReconciler) recordEnvelopeShrunk(ctx context.Context, polic
 }
 
 func resizeConfirmBlocksPod(policy *attunev1alpha1.AttunePolicy, pod *corev1.Pod) bool {
-	return confirmBlocksPod(nil, policy, pod)
+	return confirmBlocksPod(context.Background(), nil, policy, pod)
 }
 
-func (r *AttunePolicyReconciler) resizeConfirmBlocksPod(policy *attunev1alpha1.AttunePolicy, pod *corev1.Pod) bool {
-	return confirmBlocksPod(r, policy, pod)
+func (r *AttunePolicyReconciler) resizeConfirmBlocksPod(ctx context.Context, policy *attunev1alpha1.AttunePolicy, pod *corev1.Pod) bool {
+	return confirmBlocksPod(ctx, r, policy, pod)
 }
 
-func confirmBlocksPod(r *AttunePolicyReconciler, policy *attunev1alpha1.AttunePolicy, pod *corev1.Pod) bool {
-	entries, ok := loadConfirmEntries(r, policy)
+func confirmBlocksPod(ctx context.Context, r *AttunePolicyReconciler, policy *attunev1alpha1.AttunePolicy, pod *corev1.Pod) bool {
+	entries, ok := loadConfirmEntries(ctx, r, policy)
 	if !ok || pod == nil {
 		return !ok
 	}

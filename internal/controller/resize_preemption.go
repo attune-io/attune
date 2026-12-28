@@ -171,14 +171,14 @@ func preemptionUpperBound(ctx context.Context, pod *corev1.Pod, node *corev1.Nod
 }
 
 func resizeConfirmBlocks(policy *attunev1alpha1.AttunePolicy, pod *corev1.Pod, batch *resizeConfirmBatch) bool {
-	return confirmBlocks(nil, policy, pod, batch)
+	return confirmBlocks(context.Background(), nil, policy, pod, batch)
 }
 
-func (r *AttunePolicyReconciler) resizeConfirmBlocks(policy *attunev1alpha1.AttunePolicy, pod *corev1.Pod, batch *resizeConfirmBatch) bool {
-	return confirmBlocks(r, policy, pod, batch)
+func (r *AttunePolicyReconciler) resizeConfirmBlocks(ctx context.Context, policy *attunev1alpha1.AttunePolicy, pod *corev1.Pod, batch *resizeConfirmBatch) bool {
+	return confirmBlocks(ctx, r, policy, pod, batch)
 }
 
-func confirmBlocks(r *AttunePolicyReconciler, policy *attunev1alpha1.AttunePolicy, pod *corev1.Pod, batch *resizeConfirmBatch) bool {
+func confirmBlocks(ctx context.Context, r *AttunePolicyReconciler, policy *attunev1alpha1.AttunePolicy, pod *corev1.Pod, batch *resizeConfirmBatch) bool {
 	if pod == nil {
 		return false
 	}
@@ -189,7 +189,7 @@ func confirmBlocks(r *AttunePolicyReconciler, policy *attunev1alpha1.AttunePolic
 			}
 		}
 	}
-	entries, ok := loadConfirmEntries(r, policy)
+	entries, ok := loadConfirmEntries(ctx, r, policy)
 	if !ok {
 		return false
 	}
@@ -383,12 +383,13 @@ func (r *AttunePolicyReconciler) reconcileResizeConfirm(
 	// live object shows the same confirm state.
 	if live := r.livePolicy(ctx, policy); live != nil {
 		r.observePendingConfirm(policy, live)
+		r.observePendingRevert(policy, live)
 	}
 	liveHist := r.liveConfirmHistory(ctx, policy)
 	r.releaseConfirmMemoryIfLive(ctx, policy)
-	entries, ok := loadConfirmEntries(r, policy)
+	entries, ok := loadConfirmEntries(ctx, r, policy)
 	if !ok {
-		logger.Info("resize confirm annotation is unreadable; waiting out the observation period")
+		logger.Info("resize confirm status is not readable; leaving it unchanged")
 		return nil, false
 	}
 	if len(entries) == 0 || r.Clientset == nil {
@@ -397,8 +398,8 @@ func (r *AttunePolicyReconciler) reconcileResizeConfirm(
 	var keep []resizeConfirmEntry
 	var history []attunev1alpha1.ResizeHistoryEntry
 	var countAfter []resizeConfirmEntry
+	var revertAfter []resizeConfirmEntry
 	confirmed := false
-	now := r.now()
 	for _, entry := range entries {
 		entry.Looks++
 		if !confirmEntryInPolicyNamespace(policy, entry) {
@@ -441,8 +442,18 @@ func (r *AttunePolicyReconciler) reconcileResizeConfirm(
 			continue
 		}
 		if !requestAboveOriginal(fresh, entry) {
-			dropped, finErr := r.finishPreemptionEnvelope(ctx, entry)
-			if errors.Is(finErr, errConfirmDrop) || dropped {
+			dropped, updated, finErr := r.finishPreemptionEnvelope(ctx, entry)
+			if errors.Is(finErr, errConfirmDrop) {
+				continue
+			}
+			// A retry after the container is already back at the original,
+			// with the envelope already in place, still owes the Reverted
+			// row. An envelope-only write, or a request below the original,
+			// does not invent that row.
+			if dropped && !updated && containerAtOriginal(fresh, entry) {
+				r.queueRevertHistory(policy, entry, &history, liveHist, &revertAfter)
+			}
+			if dropped {
 				continue
 			}
 			keep = append(keep, entry)
@@ -479,16 +490,11 @@ func (r *AttunePolicyReconciler) reconcileResizeConfirm(
 			keep = append(keep, entry)
 			continue
 		}
-		if wrote && !entry.Refused {
-			entry.Refused = true
-			refused := r.recordPreemptionRefused(ctx, policy, entry, now)
-			if len(refused) > 0 {
-				policy.Status.ResizeHistory = appendHistory(policy.Status.ResizeHistory, historyRowsNotPresent(policy.Status.ResizeHistory, refused), maxHistoryEntries)
-				history = append(history, refused...)
-			}
-			r.refundPreemptionRate(policy, entry)
+		if wrote {
+			r.writePreemptionHold(ctx, entry)
 		}
 		if restored {
+			r.queueRevertHistory(policy, entry, &history, liveHist, &revertAfter)
 			continue
 		}
 		keep = append(keep, entry)
@@ -496,7 +502,7 @@ func (r *AttunePolicyReconciler) reconcileResizeConfirm(
 	if len(history) > 0 {
 		policy.Status.ResizeHistory = appendHistory(policy.Status.ResizeHistory, historyRowsNotPresent(policy.Status.ResizeHistory, history), maxHistoryEntries)
 	}
-	if err := r.writeResizeConfirmEntries(ctx, policy, keep, countAfter); err != nil {
+	if err := r.writeResizeConfirmEntries(ctx, policy, keep, countAfter, revertAfter); err != nil {
 		logger.Error(err, "Failed to update resize confirm annotation")
 		noteConfirmStoreErr(ctx, err)
 	}
@@ -603,6 +609,58 @@ func (r *AttunePolicyReconciler) observePendingConfirm(policy, live *attunev1alp
 	r.confirmMemory.Store(policy.Namespace+"/"+policy.Name, mem)
 }
 
+// queueRevertHistory adds the Reverted pair to the status write that removes
+// the confirm entry. The refused counter and the rate refund wait until a
+// live Get shows that row.
+func (r *AttunePolicyReconciler) queueRevertHistory(
+	policy *attunev1alpha1.AttunePolicy,
+	entry resizeConfirmEntry,
+	history *[]attunev1alpha1.ResizeHistoryEntry,
+	liveHist []attunev1alpha1.ResizeHistoryEntry,
+	revertAfter *[]resizeConfirmEntry,
+) {
+	if history == nil || revertAfter == nil {
+		return
+	}
+	if !historyHasConfirmRevert(policy.Status.ResizeHistory, entry) {
+		rows := preemptionRevertedHistory(metav1.NewTime(entry.ResizedAt), entry)
+		*history = append(*history, rows...)
+	}
+	if !historyHasConfirmRevert(liveHist, entry) {
+		*revertAfter = append(*revertAfter, entry)
+	}
+}
+
+// observePendingRevert counts a refused revert once the live history shows it.
+func (r *AttunePolicyReconciler) observePendingRevert(policy, live *attunev1alpha1.AttunePolicy) {
+	if r == nil || policy == nil || live == nil {
+		return
+	}
+	mem, ok := confirmMemoryRecord(r, policy)
+	if !ok || len(mem.pendingRevert) == 0 {
+		return
+	}
+	var left []resizeConfirmEntry
+	for _, entry := range mem.pendingRevert {
+		if !historyHasConfirmRevert(live.Status.ResizeHistory, entry) {
+			left = append(left, entry)
+			continue
+		}
+		operatormetrics.ResizePreemptionRefusedTotal.WithLabelValues(policy.Namespace, policy.Name).Inc()
+		for _, res := range []string{"cpu", "memory"} {
+			operatormetrics.ResizeTotal.WithLabelValues(entry.Namespace, entry.Workload, res, "reverted").Inc()
+		}
+		if r.Recorder != nil {
+			r.Recorder.Eventf(policy, nil, corev1.EventTypeWarning, "ResizePreemptionRefused", "resize",
+				"Reverted the increase on %s/%s because a Deferred resize can evict lower-priority pods. Set updateStrategy.allowResizePreemption: true to leave it in place.",
+				entry.Name, entry.Container)
+		}
+		r.refundPreemptionRate(policy, entry)
+	}
+	mem.pendingRevert = left
+	r.confirmMemory.Store(policy.Namespace+"/"+policy.Name, mem)
+}
+
 func confirmTrackingPresent(pod *corev1.Pod, container string, resizedAt time.Time) bool {
 	if pod == nil || pod.Annotations == nil || resizedAt.IsZero() {
 		return false
@@ -614,21 +672,24 @@ func confirmTrackingPresent(pod *corev1.Pod, container string, resizedAt time.Ti
 		pod.Annotations[annotationOriginalMemoryPrefix+container] != ""
 }
 
-// baselineReadyToDrop reports whether the pre-raise baseline is visible on a
-// clientset Get. A missing marker is stamped first. A patch error or a nil
-// pre-raise keeps the confirm entry so shrink cannot adopt the raised envelope.
+// baselineReadyToDrop reports whether a settled mismatch can leave the
+// confirm set. An existing baseline that parses CPU and memory is enough:
+// it is not rewritten, and it does not have to equal PreRaise. A missing
+// marker is stamped with the pre-raise CPU and memory. That drop waits
+// until a clientset Get shows those quantities. A patch error or a nil
+// pre-raise keeps the entry. Hugepages are not compared.
 func (r *AttunePolicyReconciler) baselineReadyToDrop(ctx context.Context, pod *corev1.Pod, entry resizeConfirmEntry) bool {
-	if r == nil || r.Clientset == nil || pod == nil || pod.Name == "" || entry.PreRaise == nil {
+	if r == nil || r.Clientset == nil || pod == nil || pod.Name == "" {
 		return false
 	}
 	fresh, err := r.Clientset.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
 	if err != nil || fresh == nil {
 		return false
 	}
-	if baselineMatchesPreRaise(fresh, entry.PreRaise) {
+	if _, ok := parsedBaselineCPUMemory(fresh); ok {
 		return true
 	}
-	if fresh.Annotations[resize.AnnotationEnvelopeBaseline] != "" {
+	if fresh.Annotations[resize.AnnotationEnvelopeBaseline] != "" || entry.PreRaise == nil {
 		return false
 	}
 	// Stamp a copy. A failed patch must not leave the pre-raise baseline
@@ -643,18 +704,49 @@ func (r *AttunePolicyReconciler) baselineReadyToDrop(ctx context.Context, pod *c
 	if err != nil || seen == nil {
 		return false
 	}
-	return baselineMatchesPreRaise(seen, entry.PreRaise)
+	return stampedCPUMemoryVisible(seen, entry.PreRaise)
 }
 
-func baselineMatchesPreRaise(pod *corev1.Pod, pre *corev1.ResourceRequirements) bool {
-	if pod == nil || pre == nil || pod.Annotations[resize.AnnotationEnvelopeBaseline] == "" {
+// parsedBaselineCPUMemory is true when the marker is set and both CPU and
+// memory requests parse. Other resources, including hugepages, are ignored.
+func parsedBaselineCPUMemory(pod *corev1.Pod) (*corev1.ResourceRequirements, bool) {
+	if pod == nil || pod.Annotations[resize.AnnotationEnvelopeBaseline] == "" {
+		return nil, false
+	}
+	got, err := resize.ParseEnvelopeBaseline(pod.Annotations)
+	if err != nil || got == nil {
+		return nil, false
+	}
+	if _, ok := got.Requests[corev1.ResourceCPU]; !ok {
+		return nil, false
+	}
+	if _, ok := got.Requests[corev1.ResourceMemory]; !ok {
+		return nil, false
+	}
+	return got, true
+}
+
+func stampedCPUMemoryVisible(pod *corev1.Pod, pre *corev1.ResourceRequirements) bool {
+	got, ok := parsedBaselineCPUMemory(pod)
+	if !ok || pre == nil {
 		return false
 	}
-	parsed, err := resize.ParseEnvelopeBaseline(pod.Annotations)
-	if err != nil || parsed == nil {
+	return qtyEqualIfSet(got.Requests, pre.Requests, corev1.ResourceCPU) &&
+		qtyEqualIfSet(got.Requests, pre.Requests, corev1.ResourceMemory) &&
+		qtyEqualIfSet(got.Limits, pre.Limits, corev1.ResourceCPU) &&
+		qtyEqualIfSet(got.Limits, pre.Limits, corev1.ResourceMemory)
+}
+
+func qtyEqualIfSet(got, want corev1.ResourceList, res corev1.ResourceName) bool {
+	wq, wok := want[res]
+	if !wok {
+		return true
+	}
+	gq, gok := got[res]
+	if !gok {
 		return false
 	}
-	return envelopeEqual(parsed, pre)
+	return gq.Equal(wq)
 }
 
 func (r *AttunePolicyReconciler) writeConfirmTracking(ctx context.Context, policy *attunev1alpha1.AttunePolicy, entry resizeConfirmEntry) error {
@@ -757,9 +849,10 @@ func (r *AttunePolicyReconciler) revertUnconfirmedGrow(ctx context.Context, entr
 // finishPreemptionEnvelope writes the saved envelope once the container
 // request is already back. It drops the confirm only after that write is
 // visible. It does not record Success.
-func (r *AttunePolicyReconciler) finishPreemptionEnvelope(ctx context.Context, entry resizeConfirmEntry) (bool, error) {
+func (r *AttunePolicyReconciler) finishPreemptionEnvelope(ctx context.Context, entry resizeConfirmEntry) (dropped bool, updated bool, err error) {
 	var intended *corev1.ResourceRequirements
-	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+	var wrote bool
+	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		fresh, getErr := r.Clientset.CoreV1().Pods(entry.Namespace).Get(ctx, entry.Name, metav1.GetOptions{})
 		if getErr != nil {
 			return getErr
@@ -774,25 +867,38 @@ func (r *AttunePolicyReconciler) finishPreemptionEnvelope(ctx context.Context, e
 		if envelopeEqual(fresh.Spec.Resources, intended) {
 			return nil
 		}
-		updated := fresh.DeepCopy()
-		updated.Spec.Resources = intended
-		_, updateErr := r.Clientset.CoreV1().Pods(entry.Namespace).UpdateResize(ctx, entry.Name, updated, metav1.UpdateOptions{})
-		return updateErr
+		pod := fresh.DeepCopy()
+		pod.Spec.Resources = intended
+		_, updateErr := r.Clientset.CoreV1().Pods(entry.Namespace).UpdateResize(ctx, entry.Name, pod, metav1.UpdateOptions{})
+		if updateErr != nil {
+			return updateErr
+		}
+		wrote = true
+		return nil
 	})
 	if errors.Is(err, errConfirmDrop) {
-		return false, errConfirmDrop
+		return false, false, errConfirmDrop
 	}
 	if errors.Is(err, errPreemptionNoWrite) || err != nil {
-		return false, nil
+		return false, false, nil
 	}
 	fresh, getErr := r.Clientset.CoreV1().Pods(entry.Namespace).Get(ctx, entry.Name, metav1.GetOptions{})
 	if getErr != nil {
-		return false, nil
+		return false, wrote, nil
 	}
 	if fresh.UID != entry.UID {
-		return false, errConfirmDrop
+		return false, wrote, errConfirmDrop
 	}
-	return !requestAboveOriginal(fresh, entry) && envelopeEqual(fresh.Spec.Resources, intended), nil
+	return !requestAboveOriginal(fresh, entry) && envelopeEqual(fresh.Spec.Resources, intended), wrote, nil
+}
+
+func containerAtOriginal(pod *corev1.Pod, entry resizeConfirmEntry) bool {
+	c := findContainerByName(pod, entry.Container)
+	if c == nil {
+		return false
+	}
+	return quantityMatch(c.Resources.Requests, entry.Original.Requests, corev1.ResourceCPU) &&
+		quantityMatch(c.Resources.Requests, entry.Original.Requests, corev1.ResourceMemory)
 }
 
 func envelopeForPreemptionRevert(pod *corev1.Pod, entry resizeConfirmEntry) *corev1.ResourceRequirements {
@@ -977,12 +1083,12 @@ func (r *AttunePolicyReconciler) storeResizeConfirmBatch(ctx context.Context, po
 	if len(added) == 0 {
 		return nil
 	}
-	existing, ok := loadConfirmEntries(r, policy)
+	existing, ok := loadConfirmEntries(ctx, r, policy)
 	if !ok {
-		existing = nil
+		return fmt.Errorf("reading resize confirm on %s/%s", policy.Namespace, policy.Name)
 	}
 	merged := mergeResizeConfirm(existing, added)
-	return r.writeResizeConfirmEntries(ctx, policy, merged, nil)
+	return r.writeResizeConfirmEntries(ctx, policy, merged, nil, nil)
 }
 
 func mergeResizeConfirm(existing, added []resizeConfirmEntry) []resizeConfirmEntry {
@@ -1003,7 +1109,7 @@ func mergeResizeConfirm(existing, added []resizeConfirmEntry) []resizeConfirmEnt
 	return out
 }
 
-func (r *AttunePolicyReconciler) writeResizeConfirmEntries(ctx context.Context, policy *attunev1alpha1.AttunePolicy, entries, countAfter []resizeConfirmEntry) error {
+func (r *AttunePolicyReconciler) writeResizeConfirmEntries(ctx context.Context, policy *attunev1alpha1.AttunePolicy, entries, countAfter, revertAfter []resizeConfirmEntry) error {
 	if policy == nil {
 		return fmt.Errorf("writing resize confirm: no policy")
 	}
@@ -1035,6 +1141,7 @@ func (r *AttunePolicyReconciler) writeResizeConfirmEntries(ctx context.Context, 
 		// only after a later live Get shows the history row.
 		r.rememberConfirm(policy, entries)
 		r.notePendingConfirm(policy, countAfter)
+		r.notePendingRevert(policy, revertAfter)
 		return fmt.Errorf("reading resize confirm status on %s/%s: %w", policy.Namespace, policy.Name, err)
 	}
 	if !confirmStatusStored(policy, &got) {
@@ -1044,7 +1151,9 @@ func (r *AttunePolicyReconciler) writeResizeConfirmEntries(ctx context.Context, 
 	// The wake-list patch can still fail after this point.
 	r.rememberConfirm(policy, entries)
 	r.notePendingConfirm(policy, countAfter)
+	r.notePendingRevert(policy, revertAfter)
 	r.observePendingConfirm(policy, &got)
+	r.observePendingRevert(policy, &got)
 
 	wakes := confirmWakes(entries)
 	var raw any
@@ -1137,35 +1246,47 @@ func confirmAnn(obj *attunev1alpha1.AttunePolicy, key string) string {
 }
 
 func decodeResizeConfirm(policy *attunev1alpha1.AttunePolicy) ([]resizeConfirmEntry, bool) {
-	return loadConfirmEntries(nil, policy)
+	return loadConfirmEntries(context.Background(), nil, policy)
 }
 
-func loadConfirmEntries(r *AttunePolicyReconciler, policy *attunev1alpha1.AttunePolicy) ([]resizeConfirmEntry, bool) {
-	// The wake annotation is not the record. Memory, when set, is the
-	// whole set not yet confirmed by a later live read. Otherwise read
-	// the live object. The informer cache is only the fallback.
+func loadConfirmEntries(ctx context.Context, r *AttunePolicyReconciler, policy *attunev1alpha1.AttunePolicy) ([]resizeConfirmEntry, bool) {
+	// Memory, when set, is the record not yet confirmed by a later live
+	// read. A failed live Get must not fall back to the informer cache:
+	// that copy can still hold a confirm state the API has already cleared.
 	if mem, ok := confirmMemoryRecord(r, policy); ok {
 		return cloneConfirmEntries(mem.entries), true
 	}
-	if live := livePolicyStatus(r, policy); live != nil {
+	live, err := livePolicyStatus(ctx, r, policy)
+	if err != nil {
+		// A missing policy is not a stale cache. Any other live-read
+		// failure must not copy the informer object back.
+		if apierrors.IsNotFound(err) {
+			return cloneConfirmEntries(decodeConfirmStatus(policy)), true
+		}
+		return nil, false
+	}
+	if live != nil {
 		return cloneConfirmEntries(decodeConfirmStatus(live)), true
 	}
 	return cloneConfirmEntries(decodeConfirmStatus(policy)), true
 }
 
-func livePolicyStatus(r *AttunePolicyReconciler, policy *attunev1alpha1.AttunePolicy) *attunev1alpha1.AttunePolicy {
+func livePolicyStatus(ctx context.Context, r *AttunePolicyReconciler, policy *attunev1alpha1.AttunePolicy) (*attunev1alpha1.AttunePolicy, error) {
 	if r == nil || policy == nil {
-		return nil
+		return nil, nil
 	}
 	reader := r.liveReader()
 	if reader == nil {
-		return nil
+		return nil, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	var live attunev1alpha1.AttunePolicy
-	if err := reader.Get(context.Background(), client.ObjectKeyFromObject(policy), &live); err != nil {
-		return nil
+	if err := reader.Get(ctx, client.ObjectKeyFromObject(policy), &live); err != nil {
+		return nil, err
 	}
-	return &live
+	return &live, nil
 }
 
 func decodeConfirmStatus(policy *attunev1alpha1.AttunePolicy) []resizeConfirmEntry {
@@ -1208,9 +1329,10 @@ func cloneConfirmEntries(in []resizeConfirmEntry) []resizeConfirmEntry {
 }
 
 type confirmMemValue struct {
-	state   string
-	entries []resizeConfirmEntry
-	pending []resizeConfirmEntry
+	state         string
+	entries       []resizeConfirmEntry
+	pending       []resizeConfirmEntry
+	pendingRevert []resizeConfirmEntry
 }
 
 func confirmMemoryRecord(r *AttunePolicyReconciler, policy *attunev1alpha1.AttunePolicy) (confirmMemValue, bool) {
@@ -1230,13 +1352,16 @@ func (r *AttunePolicyReconciler) rememberConfirm(policy *attunev1alpha1.AttunePo
 		return
 	}
 	var pending []resizeConfirmEntry
+	var pendingRevert []resizeConfirmEntry
 	if prev, ok := confirmMemoryRecord(r, policy); ok {
 		pending = cloneConfirmEntries(prev.pending)
+		pendingRevert = cloneConfirmEntries(prev.pendingRevert)
 	}
 	r.confirmMemory.Store(policy.Namespace+"/"+policy.Name, confirmMemValue{
-		state:   policy.Status.ResizeConfirmState,
-		entries: cloneConfirmEntries(entries),
-		pending: pending,
+		state:         policy.Status.ResizeConfirmState,
+		entries:       cloneConfirmEntries(entries),
+		pending:       pending,
+		pendingRevert: pendingRevert,
 	})
 }
 
@@ -1255,6 +1380,24 @@ func (r *AttunePolicyReconciler) notePendingConfirm(policy *attunev1alpha1.Attun
 		}
 	}
 	prev.pending = pending
+	r.confirmMemory.Store(policy.Namespace+"/"+policy.Name, prev)
+}
+
+func (r *AttunePolicyReconciler) notePendingRevert(policy *attunev1alpha1.AttunePolicy, add []resizeConfirmEntry) {
+	if r == nil || policy == nil || len(add) == 0 {
+		return
+	}
+	prev, ok := confirmMemoryRecord(r, policy)
+	if !ok {
+		return
+	}
+	pending := cloneConfirmEntries(prev.pendingRevert)
+	for _, entry := range add {
+		if !pendingConfirmHas(pending, entry) {
+			pending = append(pending, entry)
+		}
+	}
+	prev.pendingRevert = pending
 	r.confirmMemory.Store(policy.Namespace+"/"+policy.Name, prev)
 }
 
@@ -1283,7 +1426,7 @@ func (r *AttunePolicyReconciler) releaseConfirmMemoryIfLive(ctx context.Context,
 	if err := reader.Get(ctx, client.ObjectKeyFromObject(policy), &live); err != nil {
 		return
 	}
-	if live.Status.ResizeConfirmState == mem.state && len(mem.pending) == 0 {
+	if live.Status.ResizeConfirmState == mem.state && len(mem.pending) == 0 && len(mem.pendingRevert) == 0 {
 		r.clearConfirmMemory(policy)
 	}
 }
@@ -1325,8 +1468,8 @@ func (r *AttunePolicyReconciler) clearConfirmMemory(policy *attunev1alpha1.Attun
 	r.confirmMemory.Delete(policy.Namespace + "/" + policy.Name)
 }
 
-func resizeConfirmFast(r *AttunePolicyReconciler, policy *attunev1alpha1.AttunePolicy) (fast, slow bool) {
-	entries, ok := loadConfirmEntries(r, policy)
+func resizeConfirmFast(ctx context.Context, r *AttunePolicyReconciler, policy *attunev1alpha1.AttunePolicy) (fast, slow bool) {
+	entries, ok := loadConfirmEntries(ctx, r, policy)
 	if !ok {
 		return false, true
 	}
@@ -1345,16 +1488,16 @@ func resizeConfirmFast(r *AttunePolicyReconciler, policy *attunev1alpha1.AttuneP
 // The 2 second wake is used even when autoRevert is false. After three looks
 // the wait is the observation period, not the cooldown.
 func applyResizeConfirmRequeue(requeueAfter time.Duration, policy *attunev1alpha1.AttunePolicy) time.Duration {
-	return applyResizeConfirmRequeueFrom(nil, requeueAfter, policy)
+	return applyResizeConfirmRequeueFrom(context.Background(), nil, requeueAfter, policy)
 }
 
 func (r *AttunePolicyReconciler) applyResizeConfirmRequeue(ctx context.Context, requeueAfter time.Duration, policy *attunev1alpha1.AttunePolicy) time.Duration {
 	r.releaseConfirmMemoryIfLive(ctx, policy)
-	return applyResizeConfirmRequeueFrom(r, requeueAfter, policy)
+	return applyResizeConfirmRequeueFrom(ctx, r, requeueAfter, policy)
 }
 
-func applyResizeConfirmRequeueFrom(r *AttunePolicyReconciler, requeueAfter time.Duration, policy *attunev1alpha1.AttunePolicy) time.Duration {
-	fast, slow := resizeConfirmFast(r, policy)
+func applyResizeConfirmRequeueFrom(ctx context.Context, r *AttunePolicyReconciler, requeueAfter time.Duration, policy *attunev1alpha1.AttunePolicy) time.Duration {
+	fast, slow := resizeConfirmFast(ctx, r, policy)
 	if fast && resize.ResizeConfirmTimeout < requeueAfter {
 		return resize.ResizeConfirmTimeout
 	}
@@ -1465,6 +1608,23 @@ func preemptionHistoryRow(now metav1.Time, entry resizeConfirmEntry, res string,
 		Result:    result,
 		Reason:    reason,
 	}
+}
+
+func historyHasConfirmRevert(hist []attunev1alpha1.ResizeHistoryEntry, entry resizeConfirmEntry) bool {
+	wantFrom := quantityString(entry.Target.Requests, corev1.ResourceCPU)
+	wantTo := quantityString(entry.Original.Requests, corev1.ResourceCPU)
+	for _, h := range hist {
+		if h.Result != attunev1alpha1.ResizeResultReverted || h.Resource != "cpu" || h.Reason != reasonResizePreemptionRefused {
+			continue
+		}
+		if h.Workload != entry.Workload || h.Container != entry.Container || h.From != wantFrom || h.To != wantTo {
+			continue
+		}
+		if confirmInstantsEqual(h.Timestamp.Time, entry.ResizedAt) {
+			return true
+		}
+	}
+	return false
 }
 
 func historyHasConfirmSuccess(hist []attunev1alpha1.ResizeHistoryEntry, entry resizeConfirmEntry) bool {
