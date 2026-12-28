@@ -304,8 +304,8 @@ type AttunePolicyReconciler struct {
 	oomBumps *oomBumpPending
 
 	// confirmMemory keeps resize confirm entries until a live Get shows
-	// both the wake annotation and the status JSON. A failed annotation
-	// patch must not drop the only copy of a Deferred grow.
+	// status.resizeConfirmState. The wake annotation is not that record.
+	// A failed annotation patch must not drop the only copy of a Deferred grow.
 	confirmMemory sync.Map
 
 	// quietClamp counts a held-floor clamp once per distinct floor and cap
@@ -748,7 +748,8 @@ func (r *AttunePolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		hist, ok := r.reconcileResizeConfirm(ctx, &policy, workloads)
 		confirmSucceeded = ok
 		if len(hist) > 0 {
-			policy.Status.ResizeHistory = appendHistory(policy.Status.ResizeHistory, hist, maxHistoryEntries)
+			// The confirm status write already included these rows. Do not append them again.
+			policy.Status.ResizeHistory = appendHistory(policy.Status.ResizeHistory, historyRowsNotPresent(policy.Status.ResizeHistory, hist), maxHistoryEntries)
 		}
 	}
 	allCooling := r.allWorkloadsCooling(&policy, recWorkloads)
@@ -1025,7 +1026,7 @@ func (r *AttunePolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	// After three looks, the wait is the observation period so a stuck API
 	// does not spin and a policy with autoRevert false does not fall
 	// through to the cooldown.
-	requeueAfter = applyResizeConfirmRequeue(requeueAfter, &policy)
+	requeueAfter = r.applyResizeConfirmRequeue(ctx, requeueAfter, &policy)
 	// During data collection, use a shorter interval so new policies bootstrap
 	// faster. The cooldown is designed to space out resizes, not data collection.
 	// InsufficientData and MetricsUnavailable both retry at
