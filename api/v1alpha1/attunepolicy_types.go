@@ -711,6 +711,16 @@ type UpdateStrategy struct {
 	// +optional
 	AutoRevert *bool `json:"autoRevert,omitempty"`
 
+	// AllowResizePreemption, when true, lets Attune leave a request
+	// increase in place if the kubelet marks it Deferred. On a cluster
+	// where scheduler resize preemption is on, that Deferred grow can
+	// evict lower-priority pods on the same node. Nil and false refuse
+	// that outcome. Pods with preemptionPolicy PreemptNever, and nodes
+	// with a non-empty spec.podPreemptionPolicy.disableResizePreemption,
+	// are not preempted by the scheduler and are not refused here.
+	// +optional
+	AllowResizePreemption *bool `json:"allowResizePreemption,omitempty"`
+
 	// ResizeMethod controls what happens when an in-place resize fails.
 	//   InPlaceOnly (default): skip the pod and retry next cycle.
 	//   InPlaceOrRecreate: fall back to pod eviction if in-place resize

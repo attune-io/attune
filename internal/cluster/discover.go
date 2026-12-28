@@ -61,6 +61,9 @@ func Discover(ctx context.Context, disco discovery.DiscoveryInterface, nodes Nod
 	caps.PodLevelResourcesField = podLevelResourcesField(disco, caps, log)
 	caps.InPlacePodLevelResources = inPlacePodLevelResources(ctx, nodes, caps, log)
 	caps.HPAScaleToZero = hpaScaleToZero(disco, caps, log)
+	// Not a declared feature. v1.38 defaults the gate on.
+	// A forced-off 1.38 gate is treated as on (over-refuse).
+	caps.SchedulerResizePreemption = k8sAtLeast(caps.Major, caps.Minor, 38)
 	return caps, nil
 }
 

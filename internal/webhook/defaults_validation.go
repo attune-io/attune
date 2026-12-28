@@ -227,6 +227,9 @@ func validateDefaultsSpecPrevious(spec attunev1alpha1.AttuneDefaultsSpec, previo
 
 	// Validate CPU resource config fields.
 	var warnings admission.Warnings
+	if spec.UpdateStrategy != nil && spec.UpdateStrategy.AllowResizePreemption != nil && *spec.UpdateStrategy.AllowResizePreemption {
+		warnings = append(warnings, allowResizePreemptionWarning)
+	}
 	var history *metav1.Duration
 	if spec.MetricsSource != nil {
 		history = spec.MetricsSource.HistoryWindow

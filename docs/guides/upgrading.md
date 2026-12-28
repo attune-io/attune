@@ -50,6 +50,33 @@ removes a field, changes a field's type, changes scope, or marks a
 new field required. The running operator stays on the old version
 until that bundle is fixed. New fields on those CRDs stay optional.
 
+## Kubernetes 1.38 scheduler resize preemption
+
+Kubernetes 1.38 turns scheduler preemption for a Deferred in-place resize
+on by default. A grow that does not fit can evict lower-priority pods on
+that node. Attune does not do that unless the policy opts in.
+
+`updateStrategy.allowResizePreemption` defaults to false. Nil means false.
+An `AttuneDefaults` value of true is an explicit cluster opt-in and is not
+replaced by the built-in false. On a 1.38 control plane, Attune reverts a
+Deferred increase it submitted, unless the pod sets `preemptionPolicy: Never`
+or the node sets `spec.podPreemptionPolicy.disableResizePreemption`.
+
+The revert runs about 2 seconds after `UpdateResize`, including when
+`autoRevert` is false and including while the workload cooldown would skip
+a new resize. That wake still races the scheduler. It does not promise that
+neighbors are never evicted. A 1.38 cluster with the gate forced off is
+treated as on. A 1.37 cluster with the alpha gate forced on is treated as
+off. Attune does not read kubelet feature-gate config.
+
+`kubectl attune doctor` prints a WARN on 1.38. The row is optional and does
+not change the exit code. A custom scheduler profile that replaces Bind
+plugins must enable `DeferredPodScheduling` at Bind or deferred resizes are
+not evaluated. Attune cannot see scheduler profiles.
+
+Admission warns when the effective value is true: a Deferred request
+increase can evict lower-priority pods on the same node.
+
 ## v0.1.39 to v0.1.40
 
 No CRD change. Existing policy YAML still applies.

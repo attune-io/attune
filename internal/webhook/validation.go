@@ -74,6 +74,18 @@ type metricsTenancy struct {
 
 const sloNonPrometheusWarning = "sloGuardrails are not evaluated for a Datadog or CloudWatch metrics source; use Prometheus"
 
+const allowResizePreemptionWarning = "allowResizePreemption is true: a Deferred request increase can evict lower-priority pods on the same node"
+
+// allowResizePreemptionAdmissionWarning fires when this object sets true.
+// Nil stays false after built-in defaults, so it does not warn and does not
+// list AttuneDefaults. A cluster opt-in warns on the AttuneDefaults object.
+func allowResizePreemptionAdmissionWarning(_ context.Context, _ *AttunePolicyValidator, policy *attunev1alpha1.AttunePolicy) string {
+	if policy == nil || !pkgdefaults.AllowResizePreemption(policy.Spec.UpdateStrategy) {
+		return ""
+	}
+	return allowResizePreemptionWarning
+}
+
 func nonPrometheusSLOWarning(ms *attunev1alpha1.MetricsSource, guardrails []attunev1alpha1.SLOGuardrail) admission.Warnings {
 	if len(guardrails) == 0 || ms == nil {
 		return nil
@@ -147,6 +159,9 @@ func (v *AttunePolicyValidator) validate(ctx context.Context, old, policy *attun
 	us := policy.Spec.UpdateStrategy
 	if us == nil {
 		us = &attunev1alpha1.UpdateStrategy{}
+	}
+	if warn := allowResizePreemptionAdmissionWarning(ctx, v, policy); warn != "" {
+		warnings = append(warnings, warn)
 	}
 
 	// Validate shared ResourceConfig fields (overhead, burstSensitivity,

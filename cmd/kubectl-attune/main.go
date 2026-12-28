@@ -42,6 +42,7 @@ import (
 	sigsyaml "sigs.k8s.io/yaml"
 
 	attunev1alpha1 "github.com/attune-io/attune/api/v1alpha1"
+	"github.com/attune-io/attune/internal/cluster"
 	pkgdefaults "github.com/attune-io/attune/pkg/defaults"
 )
 
@@ -308,7 +309,14 @@ func run(args []string, buildClient dynamicClientFactory) int {
 	case "export":
 		return runExportList(ctx, dynClient, *namespace, *allNamespaces, parsedArgs)
 	case "explain":
-		printExplain(ctx, dynClient, *namespace, policyName)
+		var caps *cluster.Capabilities
+		if disc, nodes, err := buildDoctorDiscovery(*kubeconfig, ""); err == nil {
+			discovered, discErr := cluster.Discover(ctx, disc, nodes)
+			if discErr == nil {
+				caps = discovered
+			}
+		}
+		printExplainCaps(ctx, dynClient, *namespace, policyName, caps)
 	case "history":
 		printHistory(ctx, dynClient, *namespace)
 	case "preview":
@@ -1190,6 +1198,10 @@ func workloadFromConfigMap(name string, labels, data map[string]string) string {
 }
 
 func printExplain(ctx context.Context, dynClient dynamic.Interface, namespace, policyName string) {
+	printExplainCaps(ctx, dynClient, namespace, policyName, nil)
+}
+
+func printExplainCaps(ctx context.Context, dynClient dynamic.Interface, namespace, policyName string, caps *cluster.Capabilities) {
 	if namespace == "" {
 		fmt.Fprintln(os.Stderr, "Error: explain requires a single namespace. Use -n or --namespace.")
 		os.Exit(1)
@@ -1226,6 +1238,7 @@ func printExplain(ctx context.Context, dynClient dynamic.Interface, namespace, p
 			fmt.Printf("%s/%s has no recommendations yet (%s).\n", namespace, policyName, policyReadyReason(*item))
 		}
 		printEffectivePolicySummary(*item, effective, selected)
+		printResizePreemptionNote(effective, caps)
 		printReadyFailureWarnings([]unstructured.Unstructured{*item})
 		return
 	}
@@ -1233,6 +1246,7 @@ func printExplain(ctx context.Context, dynClient dynamic.Interface, namespace, p
 	fmt.Printf("Policy: %s/%s\n", namespace, policyName)
 	printReadyFailureWarnings([]unstructured.Unstructured{*item})
 	printEffectivePolicySummary(*item, effective, selected)
+	printResizePreemptionNote(effective, caps)
 	for _, r := range recs {
 		rec, ok := r.(map[string]interface{})
 		if !ok {
@@ -1337,6 +1351,16 @@ func fetchSingleDefaults(ctx context.Context, dynClient dynamic.Interface, resou
 	return defaults, nil
 }
 
+func printResizePreemptionNote(effective *attunev1alpha1.AttunePolicy, caps *cluster.Capabilities) {
+	if effective == nil || caps == nil || !caps.SchedulerResizePreemption {
+		return
+	}
+	if pkgdefaults.AllowResizePreemption(effective.Spec.UpdateStrategy) {
+		return
+	}
+	fmt.Println("Increases that the kubelet defers are reverted so other pods are not preempted.")
+}
+
 func printEffectivePolicySummary(item unstructured.Unstructured, effective *attunev1alpha1.AttunePolicy, selected selectedDefaults) {
 	if effective == nil {
 		return
@@ -1410,6 +1434,11 @@ func printEffectivePolicySummary(item unstructured.Unstructured, effective *attu
 	}
 	printEffectiveField("Observation period", obsConfigured, effectiveObservationPeriod(effective), selected, updateDefaults != nil && updateDefaults.SafetyObservationPeriod != nil)
 	printEffectiveField("Auto revert", formatBoolField(item, "spec", "updateStrategy", "autoRevert"), formatBoolPtr(effective.Spec.UpdateStrategy.AutoRevert), selected, updateDefaults != nil && updateDefaults.AutoRevert != nil)
+	allowPreempt := "false"
+	if pkgdefaults.AllowResizePreemption(effective.Spec.UpdateStrategy) {
+		allowPreempt = "true"
+	}
+	printEffectiveField("Allow resize preemption", formatBoolField(item, "spec", "updateStrategy", "allowResizePreemption"), allowPreempt, selected, updateDefaults != nil && updateDefaults.AllowResizePreemption != nil)
 	if effective.Spec.UpdateStrategy.TemplatePersistence != nil && effective.Spec.UpdateStrategy.TemplatePersistence.Enabled != nil {
 		printEffectiveField("Template persistence", formatBoolField(item, "spec", "updateStrategy", "templatePersistence", "enabled"), formatBoolPtr(effective.Spec.UpdateStrategy.TemplatePersistence.Enabled), selected, updateDefaults != nil && updateDefaults.TemplatePersistence != nil)
 		when := string(effective.Spec.UpdateStrategy.TemplatePersistence.When)

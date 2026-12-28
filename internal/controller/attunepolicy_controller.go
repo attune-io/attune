@@ -734,6 +734,17 @@ func (r *AttunePolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	for _, rec := range recommendations {
 		recWorkloads = append(recWorkloads, rec.Workload)
 	}
+	// Confirm runs before the cooldown gate. executeResizes does not run
+	// while every workload is cooling, and a Deferred condition does not
+	// enqueue the policy. The pending annotation is the only record.
+	var confirmSucceeded bool
+	if r.Clientset != nil {
+		hist, ok := r.reconcileResizeConfirm(ctx, &policy)
+		confirmSucceeded = ok
+		if len(hist) > 0 {
+			policy.Status.ResizeHistory = appendHistory(policy.Status.ResizeHistory, hist, maxHistoryEntries)
+		}
+	}
 	allCooling := r.allWorkloadsCooling(&policy, recWorkloads)
 	var newResizedCount int
 
@@ -893,6 +904,10 @@ func (r *AttunePolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			operatormetrics.DeferredAgeSeconds.WithLabelValues(policy.Namespace, policy.Name).Observe(age.Seconds())
 		}
 		r.setResizeBlockedCondition(&policy, blockers)
+		if blockers.DeferredCount > 0 && r.schedulerResizePreemptionOn() && pkgdefaults.AllowResizePreemption(policy.Spec.UpdateStrategy) {
+			logger.Info("deferred resize left in place; scheduler may preempt lower-priority pods",
+				"deferred", blockers.DeferredCount)
+		}
 	} else if !listPods && !isResizeMode(mode) && mode != attunev1alpha1.UpdateTypeRecommend {
 		// Observe / OneShot-observe-like: blockers not applicable.
 		policy.Status.Workloads.Deferred = 0
@@ -982,12 +997,17 @@ func (r *AttunePolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	// newResizedCount, not Workloads.Resized. A conflict retry can raise
 	// Resized from the other reconcile's new rows; this loser did not
 	// resize and must keep the cooldown delay.
-	if autoRevertEnabled(policy.Spec.UpdateStrategy) && (newResizedCount > 0 || safetyObservationsPending) {
+	if autoRevertEnabled(policy.Spec.UpdateStrategy) && (newResizedCount > 0 || safetyObservationsPending || confirmSucceeded) {
 		obs := getObservationPeriod(&policy)
 		if obs < requeueAfter {
 			requeueAfter = obs
 		}
 	}
+	// A pending confirm wakes in 2 seconds even when autoRevert is false.
+	// After three looks, the wait is the observation period so a stuck API
+	// does not spin and a policy with autoRevert false does not fall
+	// through to the cooldown.
+	requeueAfter = applyResizeConfirmRequeue(requeueAfter, &policy)
 	// During data collection, use a shorter interval so new policies bootstrap
 	// faster. The cooldown is designed to space out resizes, not data collection.
 	// InsufficientData and MetricsUnavailable both retry at

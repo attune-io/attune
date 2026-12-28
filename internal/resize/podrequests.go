@@ -41,6 +41,24 @@ func PodRequestTotals(pod *corev1.Pod) (cpuMilli, memBytes int64) {
 	return reqs.Cpu().MilliValue(), reqs.Memory().Value()
 }
 
+// PodAllocatedRequestUpperBound is the max of PodRequestTotals and
+// status.allocatedResources for CPU and memory. A missing status field
+// is the spec total. Callers that are not refusing preemption stay on
+// PodRequestTotals.
+func PodAllocatedRequestUpperBound(pod *corev1.Pod) (cpuMilli, memBytes int64) {
+	cpuMilli, memBytes = PodRequestTotals(pod)
+	if pod == nil || len(pod.Status.AllocatedResources) == 0 {
+		return cpuMilli, memBytes
+	}
+	if q, ok := pod.Status.AllocatedResources[corev1.ResourceCPU]; ok && q.MilliValue() > cpuMilli {
+		cpuMilli = q.MilliValue()
+	}
+	if q, ok := pod.Status.AllocatedResources[corev1.ResourceMemory]; ok && q.Value() > memBytes {
+		memBytes = q.Value()
+	}
+	return cpuMilli, memBytes
+}
+
 // PodLimitTotals returns the pod's effective CPU (millicores) and memory
 // (bytes) limits, using the same init, sidecar, and overhead rules as
 // PodRequestTotals.

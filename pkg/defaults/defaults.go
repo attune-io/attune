@@ -66,6 +66,10 @@ func ApplyBuiltInDefaults(policy *attunev1alpha1.AttunePolicy) {
 		v := attunev1alpha1.DefaultAutoRevert
 		policy.Spec.UpdateStrategy.AutoRevert = &v
 	}
+	if policy.Spec.UpdateStrategy.AllowResizePreemption == nil {
+		v := attunev1alpha1.DefaultAllowResizePreemption
+		policy.Spec.UpdateStrategy.AllowResizePreemption = &v
+	}
 	if policy.Spec.UpdateStrategy.MaxConcurrentResizes == 0 {
 		policy.Spec.UpdateStrategy.MaxConcurrentResizes = attunev1alpha1.DefaultMaxConcurrentResizes
 	}
@@ -574,6 +578,12 @@ func MergeMetricsSource(policy *attunev1alpha1.MetricsSource, defaults *attunev1
 	return inherited
 }
 
+// AllowResizePreemption reports the effective opt-in. Nil is false even
+// when the caller forgot ApplyBuiltInDefaults.
+func AllowResizePreemption(us *attunev1alpha1.UpdateStrategy) bool {
+	return us != nil && us.AllowResizePreemption != nil && *us.AllowResizePreemption
+}
+
 // MergeUpdateStrategy merges default update strategy values into the policy.
 func MergeUpdateStrategy(policy *attunev1alpha1.UpdateStrategy, defaults *attunev1alpha1.UpdateStrategy) []string {
 	if defaults == nil {
@@ -591,6 +601,10 @@ func MergeUpdateStrategy(policy *attunev1alpha1.UpdateStrategy, defaults *attune
 	if policy.AutoRevert == nil && defaults.AutoRevert != nil {
 		policy.AutoRevert = defaults.AutoRevert
 		inherited = append(inherited, "autoRevert")
+	}
+	if policy.AllowResizePreemption == nil && defaults.AllowResizePreemption != nil {
+		policy.AllowResizePreemption = defaults.AllowResizePreemption
+		inherited = append(inherited, "allowResizePreemption")
 	}
 	if policy.ResizeMethod == "" && defaults.ResizeMethod != "" {
 		policy.ResizeMethod = defaults.ResizeMethod

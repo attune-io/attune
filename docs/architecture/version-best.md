@@ -230,7 +230,8 @@ func ParseGitVersion(gitVersion string) (major, minor uint, ok bool)
 | `InPlacePodLevelResources` | See the three-way rule below. Empty `declaredFeatures` is **not** off. | Cannot list nodes, or every Ready node has nil/empty `declaredFeatures`: GitVersion >= 1.36. |
 | `HPAScaleToZero` | OpenAPI for `HorizontalPodAutoscalerConditionType` includes `ScaledToZero`, or GitVersion >= 1.37. **Doctor and E2E gating only.** `ClassifyWorkloadIdle` does not read this flag. | false |
 | `AllowInPlaceMemoryLimitDecrease` | GitVersion >= 1.34 only. API still advertises `/resize` on 1.33; the rejection is validation | false only when ServerVersion is unusable or GitVersion does not parse (today's behavior) |
-| Alpha hooks | always false in `Discover` | n/a |
+| `SchedulerResizePreemption` | GitVersion >= 1.38. Not a declared feature. A forced-off 1.38 gate is treated as on. A 1.37 cluster with the alpha gate forced on is treated as off. | false when ServerVersion is unusable |
+| Memory-backed volume and exclusive CPU | always false in `Discover` | n/a |
 
 **`InPlacePodLevelResources` three-way probe** (do not collapse "name absent" into off):
 
@@ -242,6 +243,8 @@ func ParseGitVersion(gitVersion string) (major, minor uint, ok bool)
 4. Cannot list nodes ⇒ same GitVersion >= 1.36 fallback. A node-list error does not inspect features.
 
 After the feature GAs, kubelets drop this name and keep listing other features (`MaxVersion`). That non-empty omission is case 2, not case 3. Empty-or-omitted plus GitVersion past that GA minor is **true** only with the skew and Windows guards above. Do not freeze "name absent ⇒ false" forever, and do not treat every 1.38 omission as on.
+
+Kubernetes 1.38 also turns scheduler preemption for a Deferred in-place grow on by default. `Discover` sets `SchedulerResizePreemption` from GitVersion >= 1.38. There is no declared-feature probe for that gate. Attune reverts those grows unless `updateStrategy.allowResizePreemption` is true. Pods with `preemptionPolicy: Never`, and nodes with a non-empty `spec.podPreemptionPolicy.disableResizePreemption`, are left in place. The 2 second confirm still races the scheduler.
 
 Required unit tests: name present ⇒ true; non-empty list without the name ⇒ false; empty list + `v1.36.4` ⇒ true; empty list + `v1.35.8` ⇒ false; list error + `v1.36.4` ⇒ true.
 

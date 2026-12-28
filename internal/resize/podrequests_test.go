@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 )
 
 func reqList(t *testing.T, cpu, mem string) corev1.ResourceList {
@@ -147,6 +148,30 @@ func TestPodRequestTotals(t *testing.T) {
 			assert.Equal(t, tt.wantMem, mem, "memory bytes")
 		})
 	}
+}
+
+func TestPodAllocatedRequestUpperBound(t *testing.T) {
+	t.Parallel()
+	pod := &corev1.Pod{Spec: corev1.PodSpec{
+		Containers: []corev1.Container{{
+			Name: "main",
+			Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("100m"),
+				corev1.ResourceMemory: resource.MustParse("128Mi"),
+			}},
+		}},
+	}}
+	cpu, mem := PodAllocatedRequestUpperBound(pod)
+	wantMem := resource.MustParse("128Mi")
+	assert.Equal(t, int64(100), cpu)
+	assert.Equal(t, wantMem.Value(), mem)
+	pod.Status.AllocatedResources = corev1.ResourceList{
+		corev1.ResourceCPU:    resource.MustParse("2"),
+		corev1.ResourceMemory: resource.MustParse("64Mi"),
+	}
+	cpu, mem = PodAllocatedRequestUpperBound(pod)
+	assert.Equal(t, int64(2000), cpu)
+	assert.Equal(t, wantMem.Value(), mem)
 }
 
 // TestPlannedPod pins the shape the resize engine writes: the target merged

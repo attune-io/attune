@@ -818,6 +818,16 @@ spec:
               updateStrategy:
                 description: UpdateStrategy configures default update strategy settings.
                 properties:
+                  allowResizePreemption:
+                    description: |-
+                      AllowResizePreemption, when true, lets Attune leave a request
+                      increase in place if the kubelet marks it Deferred. On a cluster
+                      where scheduler resize preemption is on, that Deferred grow can
+                      evict lower-priority pods on the same node. Nil and false refuse
+                      that outcome. Pods with preemptionPolicy PreemptNever, and nodes
+                      with a non-empty spec.podPreemptionPolicy.disableResizePreemption,
+                      are not preempted by the scheduler and are not refused here.
+                    type: boolean
                   autoRevert:
                     description: |-
                       AutoRevert automatically reverts changes if degradation is detected.
@@ -2074,6 +2084,16 @@ spec:
               updateStrategy:
                 description: UpdateStrategy configures default update strategy settings.
                 properties:
+                  allowResizePreemption:
+                    description: |-
+                      AllowResizePreemption, when true, lets Attune leave a request
+                      increase in place if the kubelet marks it Deferred. On a cluster
+                      where scheduler resize preemption is on, that Deferred grow can
+                      evict lower-priority pods on the same node. Nil and false refuse
+                      that outcome. Pods with preemptionPolicy PreemptNever, and nodes
+                      with a non-empty spec.podPreemptionPolicy.disableResizePreemption,
+                      are not preempted by the scheduler and are not refused here.
+                    type: boolean
                   autoRevert:
                     description: |-
                       AutoRevert automatically reverts changes if degradation is detected.
@@ -3970,6 +3990,16 @@ spec:
                 description: UpdateStrategy configures how and when to apply resource
                   changes.
                 properties:
+                  allowResizePreemption:
+                    description: |-
+                      AllowResizePreemption, when true, lets Attune leave a request
+                      increase in place if the kubelet marks it Deferred. On a cluster
+                      where scheduler resize preemption is on, that Deferred grow can
+                      evict lower-priority pods on the same node. Nil and false refuse
+                      that outcome. Pods with preemptionPolicy PreemptNever, and nodes
+                      with a non-empty spec.podPreemptionPolicy.disableResizePreemption,
+                      are not preempted by the scheduler and are not refused here.
+                    type: boolean
                   autoRevert:
                     description: |-
                       AutoRevert automatically reverts changes if degradation is detected.

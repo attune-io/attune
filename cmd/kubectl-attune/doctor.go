@@ -303,6 +303,7 @@ func runDoctorChecksFull(ctx context.Context, disc discovery.DiscoveryInterface,
 			name: "Prometheus", required: false, ok: false,
 			detail: detail,
 		})
+		results = append(results, doctorResizePreemptionResult(caps, discErr))
 		results = append(results, attunePolicyDoctorResult(objects, listErr))
 		return results
 	}
@@ -334,6 +335,7 @@ func runDoctorChecksFull(ctx context.Context, disc discovery.DiscoveryInterface,
 		results = append(results, doctorResult{
 			name: "Prometheus", required: false, detail: strings.Join(failed, "; "),
 		})
+		results = append(results, doctorResizePreemptionResult(caps, discErr))
 		results = append(results, attunePolicyDoctorResult(objects, listErr))
 		return results
 	}
@@ -357,8 +359,34 @@ func runDoctorChecksFull(ctx context.Context, disc discovery.DiscoveryInterface,
 		name: "Prometheus", required: false, ok: len(reachable) > 0,
 		detail: detail,
 	})
+	results = append(results, doctorResizePreemptionResult(caps, discErr))
 	results = append(results, attunePolicyDoctorResult(objects, listErr))
 	return results
+}
+
+func doctorResizePreemptionResult(caps *cluster.Capabilities, discErr error) doctorResult {
+	if discErr != nil || caps == nil {
+		return doctorResult{
+			name: "Resize preemption", required: false, ok: true,
+			detail: "skipped (server version unavailable)",
+		}
+	}
+	if caps.Minor < 38 && caps.Major <= 1 {
+		return doctorResult{
+			name: "Resize preemption", required: false, ok: true,
+			detail: "scheduler resize preemption is not on by default on this control plane",
+		}
+	}
+	if !caps.SchedulerResizePreemption {
+		return doctorResult{
+			name: "Resize preemption", required: false, ok: true,
+			detail: "scheduler resize preemption is not on by default on this control plane",
+		}
+	}
+	return doctorResult{
+		name: "Resize preemption", required: false, ok: false,
+		detail: "a Deferred in-place grow can evict lower-priority pods on that node. Attune reverts those grows unless updateStrategy.allowResizePreemption is true. A custom scheduler profile that replaces Bind plugins must enable DeferredPodScheduling at Bind or the scheduler will not evaluate the deferred resize. Attune cannot see scheduler profiles.",
+	}
 }
 
 func doctorVersionResult(caps *cluster.Capabilities, discErr error) doctorResult {

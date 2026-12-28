@@ -1327,6 +1327,32 @@ func TestMergeUpdateStrategy_StatusBudget(t *testing.T) {
 	assert.False(t, *policy.IncludeExplanationsInStatus)
 }
 
+func TestAllowResizePreemptionMerge(t *testing.T) {
+	policy := &attunev1alpha1.AttunePolicy{}
+	ApplyBuiltInDefaults(policy)
+	require.NotNil(t, policy.Spec.UpdateStrategy.AllowResizePreemption)
+	assert.False(t, *policy.Spec.UpdateStrategy.AllowResizePreemption)
+	assert.False(t, AllowResizePreemption(nil))
+	assert.False(t, AllowResizePreemption(&attunev1alpha1.UpdateStrategy{}))
+
+	optIn := true
+	merged := &attunev1alpha1.AttunePolicy{}
+	defaults := &attunev1alpha1.AttuneDefaults{Spec: attunev1alpha1.AttuneDefaultsSpec{
+		UpdateStrategy: &attunev1alpha1.UpdateStrategy{AllowResizePreemption: &optIn},
+	}}
+	notes := MergeDefaults(merged, defaults)
+	assert.Contains(t, notes, "allowResizePreemption")
+	ApplyBuiltInDefaults(merged)
+	assert.True(t, AllowResizePreemption(merged.Spec.UpdateStrategy))
+
+	explicit := false
+	kept := &attunev1alpha1.AttunePolicy{Spec: attunev1alpha1.AttunePolicySpec{
+		UpdateStrategy: &attunev1alpha1.UpdateStrategy{AllowResizePreemption: &explicit},
+	}}
+	MergeDefaults(kept, defaults)
+	assert.False(t, AllowResizePreemption(kept.Spec.UpdateStrategy))
+}
+
 func TestMustParseBuiltInDuration_Constants(t *testing.T) {
 	assert.Equal(t, time.Hour, mustParseBuiltInDuration(attunev1alpha1.DefaultCooldown))
 	assert.Equal(t, 168*time.Hour, mustParseBuiltInDuration(attunev1alpha1.DefaultHistoryWindow))

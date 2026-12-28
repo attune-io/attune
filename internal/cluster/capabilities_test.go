@@ -297,9 +297,9 @@ func TestDiscover_V138EmptyNodesKeepsHooksFalse(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, caps)
 	assert.True(t, caps.InPlacePodLevelResources, "empty nodes + 1.38 takes the GitVersion path")
+	assert.True(t, caps.SchedulerResizePreemption, "GitVersion >= 1.38")
 	assert.False(t, caps.MemoryBackedVolumeResize)
 	assert.False(t, caps.ExclusiveCPUInPlace)
-	assert.False(t, caps.SchedulerResizePreemption)
 }
 
 func TestDiscover_DeclaredFeatureNameOn(t *testing.T) {

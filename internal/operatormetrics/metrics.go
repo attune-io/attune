@@ -190,6 +190,14 @@ var (
 		[]string{"namespace", "workload"},
 	)
 
+	ResizePreemptionRefusedTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "attune_resize_preemption_refused_total",
+			Help: "Deferred request increases reverted because scheduler resize preemption was not allowed",
+		},
+		[]string{"namespace", "policy"},
+	)
+
 	// PodsDeferred is the current count of pods with kubelet Deferred resize
 	// (PodResizePending reason Deferred) for a policy.
 	PodsDeferred = prometheus.NewGaugeVec(
@@ -437,6 +445,7 @@ func init() {
 		BudgetExhaustedTotal,
 		EvictionTotal,
 		InfeasibleSkippedTotal,
+		ResizePreemptionRefusedTotal,
 		PodsDeferred,
 		PodsInfeasible,
 		DeferredAgeSeconds,

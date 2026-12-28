@@ -538,6 +538,8 @@ func (r *AttunePolicyReconciler) executeResizes(
 		logger.Info("No clientset configured, skipping resize execution")
 		return 0, nil
 	}
+	ctx = r.contextWithPreemption(ctx, policy)
+	confirmBatch := &resizeConfirmBatch{}
 
 	mode := policy.Spec.UpdateStrategy.Type
 	canaryPct := int32(10)
@@ -911,7 +913,15 @@ func (r *AttunePolicyReconciler) executeResizes(
 						SkipEviction: skipEviction,
 						LiveApplied:  true,
 						ApplyMeta:    action.ApplyMeta,
+						Confirm:      confirmBatch,
 					})
+					if outcome == resizeOutcomeConfirmPending {
+						podHistory = append(podHistory, entries...)
+						if resizeHistoryReverted(entries) {
+							refundBudget(cpuIncrease, memIncrease)
+						}
+						continue
+					}
 					if outcome == resizeOutcomeNone {
 						podHistory = append(podHistory, entries...)
 						refundBudget(cpuIncrease, memIncrease)
@@ -968,6 +978,9 @@ func (r *AttunePolicyReconciler) executeResizes(
 			totalResized++
 		}
 	}
+	if err := r.storeResizeConfirmBatch(ctx, policy, confirmBatch); err != nil {
+		logger.Error(err, "Failed to store resize confirm entries")
+	}
 
 	return totalResized, history
 }
@@ -994,6 +1007,8 @@ type resizeParams struct {
 	LiveApplied bool
 	// ApplyMeta is the clamp/floor result from plan when LiveApplied is set.
 	ApplyMeta liveResizeApplyMeta
+	// Confirm collects grows that must not record Success until a later Get.
+	Confirm *resizeConfirmBatch
 }
 
 // resizeOutcome tells executeResizes whether a container resize succeeded
@@ -1007,6 +1022,9 @@ const (
 	// resizeOutcomeEvictionBlocked means eviction fallback ran and did not
 	// evict (last replica, list failure, no selector, or PDB denial).
 	resizeOutcomeEvictionBlocked
+	// resizeOutcomeConfirmPending means UpdateResize was sent and Success
+	// waits for reconcileResizeConfirm. Do not mark the resize time.
+	resizeOutcomeConfirmPending
 )
 
 // resizeContainer performs a single container resize on a pod, including
@@ -1021,6 +1039,11 @@ func (r *AttunePolicyReconciler) resizeContainer(
 	policy, pod, workload, workloadName := p.Policy, p.Pod, p.Workload, p.WorkloadName
 	containerRec, resizer, monitor, now := p.ContainerRec, p.Resizer, p.Monitor, p.Now
 	target := p.Target
+	if resizeConfirmBlocks(policy, pod, containerRec.Name) {
+		logger.V(1).Info("Skipping resize: preemption confirm is still pending",
+			"pod", pod.Name, "container", containerRec.Name)
+		return nil, resizeOutcomeNone
+	}
 
 	// Live-Get before floor and pressure gates unless executeResizes already
 	// applied the live target for budget accounting. The listed/informer pod
@@ -1244,6 +1267,26 @@ func (r *AttunePolicyReconciler) resizeContainer(
 			return entries, resizeOutcomeEvictionBlocked
 		}
 		return entries, resizeOutcomeNone
+	}
+
+	if r.resizePreemptionRefusalApplies(ctx, policy, pod) && targetIncreasesRequests(pod, containerRec.Name, target) {
+		var restartCount int32
+		if cs := findContainerStatusByName(pod, containerRec.Name); cs != nil {
+			restartCount = cs.RestartCount
+		}
+		oomStamp := ""
+		if pending, ok := r.peekOOMBump(policy, workload, containerRec.Name, pod); ok {
+			if !pending.AnnotationOnly && !memoryTargetRaisesLive(pod, containerRec.Name, target) {
+				r.dropOOMBumpStamp(policy, workload, containerRec.Name, pod.Namespace, pod.Name, true)
+			} else if raw, fmtErr := formatOOMBumpRecord(pending.Stamp); fmtErr == nil {
+				oomStamp = raw
+			}
+		}
+		hist, outcome := r.observeSubmittedResize(ctx, policy, pod, containerRec, workloadName, now, results, restartCount, oomStamp, p.Confirm)
+		if outcome == resizeOutcomeConfirmPending && !resizeHistoryReverted(hist) {
+			keepQuota = true
+		}
+		return hist, outcome
 	}
 
 	operatormetrics.ResizeDuration.WithLabelValues(pod.Namespace, workloadName).Observe(time.Since(resizeStart).Seconds())
@@ -2097,17 +2140,21 @@ func earliestSuccessfulInPlaceAfter(history []attunev1alpha1.ResizeHistoryEntry,
 // nodeCache uses sync.Map for safe concurrent access when MaxConcurrentResizes > 1.
 // neighborReq is the compact per-pod request total used for self-exclusion.
 type neighborReq struct {
-	ns, name string
-	cpu, mem int64
+	ns, name           string
+	cpu, mem           int64
+	cpuUpper, memUpper int64
 }
 
 // nodeNeighborCache holds per-cycle neighbor request sums for one node.
 // Full pod objects are not retained after the List is reduced.
+// Upper totals are max(spec, status.allocatedResources) and are used only
+// when a Deferred grow would be refused.
 type nodeNeighborCache struct {
-	totalCPU, totalMem int64
-	byUID              map[types.UID]neighborReq
-	byName             map[string]neighborReq // namespace/name for empty-UID tests
-	err                error
+	totalCPU, totalMem           int64
+	totalCPUUpper, totalMemUpper int64
+	byUID                        map[types.UID]neighborReq
+	byName                       map[string]neighborReq // namespace/name for empty-UID tests
+	err                          error
 }
 
 type resizePreChecks struct {
@@ -2228,8 +2275,17 @@ func (r *AttunePolicyReconciler) shouldSkipResize(
 				// fit after other pods already reserved allocatable.
 				// Decreases stay allowed. A failed neighbor list is
 				// fail-closed for increases (see nErr below).
+				if holdSkip, holdReason := r.preemptionHoldSkip(ctx, pod, containerRec.Name, target, node, checks); holdSkip {
+					return true, holdReason
+				}
 				if targetIncreasesRequests(pod, containerRec.Name, target) {
-					nCPU, nMem, nErr := r.neighborRequestTotals(ctx, pod, checks)
+					var nCPU, nMem int64
+					var nErr error
+					if preemptionUpperBound(ctx, pod, node) {
+						nCPU, nMem, nErr = r.neighborRequestUpperBound(ctx, pod, checks)
+					} else {
+						nCPU, nMem, nErr = r.neighborRequestTotals(ctx, pod, checks)
+					}
 					if nErr != nil {
 						return true, "node neighbor list unavailable; skipping request increase"
 					}
@@ -2445,8 +2501,11 @@ func (r *AttunePolicyReconciler) listNodeNeighbors(ctx context.Context, nodeName
 			// is computed here too, so exclude subtracts it exactly.
 			req := neighborReq{ns: p.Namespace, name: p.Name}
 			req.cpu, req.mem = resize.PodRequestTotals(p)
+			req.cpuUpper, req.memUpper = resize.PodAllocatedRequestUpperBound(p)
 			out.totalCPU += req.cpu
 			out.totalMem += req.mem
+			out.totalCPUUpper += req.cpuUpper
+			out.totalMemUpper += req.memUpper
 			if p.UID != "" {
 				out.byUID[p.UID] = req
 			}
@@ -2484,6 +2543,34 @@ func (r *AttunePolicyReconciler) neighborRequestTotals(ctx context.Context, pod 
 	}
 	cpu, mem = cached.exclude(pod)
 	return cpu, mem, nil
+}
+
+// neighborRequestUpperBound is neighborRequestTotals using the allocated
+// upper bound. PodRequestTotals stays spec-only for every other caller.
+func (r *AttunePolicyReconciler) neighborRequestUpperBound(ctx context.Context, pod *corev1.Pod, checks *resizePreChecks) (cpu, mem int64, err error) {
+	if pod.Spec.NodeName == "" {
+		return 0, 0, nil
+	}
+	cached, err := r.loadNodeNeighbors(ctx, pod.Spec.NodeName, checks)
+	if err != nil {
+		return 0, 0, err
+	}
+	cpu, mem = cached.excludeUpper(pod)
+	return cpu, mem, nil
+}
+
+func (c nodeNeighborCache) excludeUpper(pod *corev1.Pod) (cpu, mem int64) {
+	if pod != nil && pod.UID != "" {
+		if e, ok := c.byUID[pod.UID]; ok {
+			return c.totalCPUUpper - e.cpuUpper, c.totalMemUpper - e.memUpper
+		}
+	}
+	if pod != nil {
+		if e, ok := c.byName[pod.Namespace+"/"+pod.Name]; ok {
+			return c.totalCPUUpper - e.cpuUpper, c.totalMemUpper - e.memUpper
+		}
+	}
+	return c.totalCPUUpper, c.totalMemUpper
 }
 
 // targetIncreasesRequests reports whether target raises CPU and/or memory
