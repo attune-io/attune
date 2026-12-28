@@ -42,9 +42,10 @@ func PodRequestTotals(pod *corev1.Pod) (cpuMilli, memBytes int64) {
 }
 
 // PodAllocatedRequestUpperBound is the max of the spec total, pod-level
-// status.allocatedResources, and the sum of container allocatedResources.
-// A missing status field keeps the spec total. Callers that are not
-// refusing preemption stay on PodRequestTotals.
+// status.allocatedResources, and container allocatedResources aggregated
+// with the scheduler max-of-inits rule. A regular init is not added on
+// top of the app containers. A missing status field keeps the spec total.
+// Callers that are not refusing preemption stay on PodRequestTotals.
 func PodAllocatedRequestUpperBound(pod *corev1.Pod) (cpuMilli, memBytes int64) {
 	cpuMilli, memBytes = PodRequestTotals(pod)
 	if pod == nil {
@@ -56,7 +57,7 @@ func PodAllocatedRequestUpperBound(pod *corev1.Pod) (cpuMilli, memBytes int64) {
 	if q, ok := pod.Status.AllocatedResources[corev1.ResourceMemory]; ok && q.Value() > memBytes {
 		memBytes = q.Value()
 	}
-	cCPU, cMem := containerAllocatedSum(pod)
+	cCPU, cMem := containerAllocatedUpper(pod)
 	if cCPU > cpuMilli {
 		cpuMilli = cCPU
 	}
@@ -66,23 +67,23 @@ func PodAllocatedRequestUpperBound(pod *corev1.Pod) (cpuMilli, memBytes int64) {
 	return cpuMilli, memBytes
 }
 
-func containerAllocatedSum(pod *corev1.Pod) (cpuMilli, memBytes int64) {
+// containerAllocatedUpper uses AggregateContainerRequests so a finished
+// init counts as max(init, app), not init plus app. The pod-level feature
+// flag stays off so an empty pod-level allocated map does not replace the
+// container aggregate. PodAllocatedRequestUpperBound still takes the outer
+// max with spec totals and pod-level status.allocatedResources.
+func containerAllocatedUpper(pod *corev1.Pod) (cpuMilli, memBytes int64) {
 	if pod == nil {
 		return 0, 0
 	}
-	add := func(list corev1.ResourceList) {
-		if q, ok := list[corev1.ResourceCPU]; ok {
-			cpuMilli += q.MilliValue()
-		}
-		if q, ok := list[corev1.ResourceMemory]; ok {
-			memBytes += q.Value()
-		}
+	reqs := resourcehelper.AggregateContainerRequests(pod, resourcehelper.PodResourcesOptions{
+		UseStatusResources: true,
+	})
+	if q := reqs.Cpu(); q != nil {
+		cpuMilli = q.MilliValue()
 	}
-	for i := range pod.Status.ContainerStatuses {
-		add(pod.Status.ContainerStatuses[i].AllocatedResources)
-	}
-	for i := range pod.Status.InitContainerStatuses {
-		add(pod.Status.InitContainerStatuses[i].AllocatedResources)
+	if q := reqs.Memory(); q != nil {
+		memBytes = q.Value()
 	}
 	return cpuMilli, memBytes
 }
