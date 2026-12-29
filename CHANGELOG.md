@@ -6,6 +6,20 @@ The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.43](https://github.com/attune-io/attune/compare/v0.1.42...v0.1.43) (2026-12-29)
+
+
+### Features
+
+* shrink leftover envelope slack and refuse deferred preemption ([#1253](https://github.com/attune-io/attune/issues/1253)) ([ac3d681](https://github.com/attune-io/attune/commit/ac3d68121420869e64363cfb5010f349a00efb96))
+
+
+### Bug Fixes
+
+* keep deferred revert envelopes on the saved pre-raise value ([#1255](https://github.com/attune-io/attune/issues/1255)) ([f272f67](https://github.com/attune-io/attune/commit/f272f674c39fa5da7315d0930102ba9c855b0d7d))
+* keep preemption refunds, cooldown, and inherited revert matches ([#1256](https://github.com/attune-io/attune/issues/1256)) ([b487b31](https://github.com/attune-io/attune/commit/b487b3186f3081bf746092c85172fde3efb3bab2))
+* keep windows tool paths in make recipes ([#1259](https://github.com/attune-io/attune/issues/1259)) ([2f376a1](https://github.com/attune-io/attune/commit/2f376a1aca2831ba9d91fb605c13a9a535602fcc))
+
 ## [0.1.42](https://github.com/attune-io/attune/compare/v0.1.41...v0.1.42) (2026-12-16)
 
 
