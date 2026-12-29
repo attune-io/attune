@@ -394,6 +394,69 @@ func TestReconcile_ConfirmStoreFailureStampsCooldownOnNextCycle(t *testing.T) {
 	}
 }
 
+func TestReconcile_WakeListFailureKeepsBlockerCounts(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 28, 18, 0, 0, 0, time.UTC)
+	const workload = "keep-blockers"
+	hold := newResizePod(workload, "100m", "64Mi", "1000m", "1Gi")
+	hold.Name = workload + "-hold"
+	okPod := hold.DeepCopy()
+	okPod.Name = workload + "-ok"
+	never := corev1.PreemptNever
+	okPod.Spec.PreemptionPolicy = &never
+	policy := newTestPolicy("confirm-keep-blockers", "default")
+	policy.Spec.TargetRef.Name = stringPtr(workload)
+	policy.Spec.UpdateStrategy.Type = attunev1alpha1.UpdateTypeAuto
+	policy.Spec.UpdateStrategy.AutoRevert = boolPtr(false)
+	policy.Spec.CPU.MaxChangePercent = int32Ptr(100)
+	policy.Spec.UpdateStrategy.Cooldown = &metav1.Duration{Duration: time.Hour}
+	policy.Status.Workloads.Pending = 7
+	policy.Status.Workloads.Deferred = 5
+	policy.Status.Workloads.Infeasible = 3
+	deploy := newTestDeployment(workload, "default", map[string]string{"app": workload})
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default"}}
+	scheme := testScheme()
+	base := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(ns, policy, deploy, hold, okPod).
+		WithStatusSubresource(&attunev1alpha1.AttunePolicy{}).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				if _, isPolicy := obj.(*attunev1alpha1.AttunePolicy); isPolicy {
+					raw, err := patch.Data(obj)
+					if err == nil && bytes.Contains(raw, []byte(annotationResizeConfirmPending)) {
+						return errors.New("confirm annotation denied")
+					}
+				}
+				return c.Patch(ctx, obj, patch, opts...)
+			},
+		}).Build()
+	r := NewAttunePolicyReconciler()
+	r.Client = base
+	r.Scheme = scheme
+	r.MetricsFactory = mockMetricsFactory(&mockCollector{
+		queryRangeFunc: func(context.Context, string, time.Time, time.Time, time.Duration) ([]rsmetrics.Sample, error) {
+			return generateSamples(200, 0.5), nil
+		},
+	})
+	r.RequeueJitter = 0
+	r.Clientset = kubefake.NewSimpleClientset(hold.DeepCopy(), okPod.DeepCopy())
+	r.Capabilities = &cluster.Capabilities{Major: 1, Minor: 38, SchedulerResizePreemption: true}
+	r.SetNowFunc(func() time.Time { return now })
+	key := types.NamespacedName{Name: policy.Name, Namespace: policy.Namespace}
+
+	_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: key})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "storing resize confirm")
+	var stored attunev1alpha1.AttunePolicy
+	require.NoError(t, base.Get(context.Background(), key, &stored))
+	cpu, _ := successPairCount(stored.Status.ResizeHistory, workload)
+	assert.Equal(t, 1, cpu, "the landed resize must be stored before the wake-list failure")
+	assert.Equal(t, int32(7), stored.Status.Workloads.Pending)
+	assert.Equal(t, int32(5), stored.Status.Workloads.Deferred)
+	assert.Equal(t, int32(3), stored.Status.Workloads.Infeasible)
+	assert.Equal(t, int32(0), stored.Status.Workloads.Resized)
+}
+
 func TestPersistConfirmOutcomeReadsLiveResourceVersion(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 12, 28, 16, 0, 0, 0, time.UTC)

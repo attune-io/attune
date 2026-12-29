@@ -1389,26 +1389,44 @@ func (r *AttunePolicyReconciler) writeResizeConfirmEntries(ctx context.Context, 
 	return last
 }
 
+// writeConfirmStatus merges history and ResizeConfirmState onto the live
+// object. Reconcile has already replaced Workloads, and Pending, Deferred,
+// and Infeasible are still zero. A failed wake-list patch returns before
+// those counts are filled, so this write must leave the stored values.
 func (r *AttunePolicyReconciler) writeConfirmStatus(ctx context.Context, policy *attunev1alpha1.AttunePolicy) error {
+	if r == nil || r.Client == nil || policy == nil {
+		return fmt.Errorf("writing resize confirm status: no client")
+	}
 	state := policy.Status.ResizeConfirmState
 	hist := append([]attunev1alpha1.ResizeHistoryEntry(nil), policy.Status.ResizeHistory...)
+	reader := r.liveReader()
+	if reader == nil {
+		return fmt.Errorf("writing resize confirm status on %s/%s: no client", policy.Namespace, policy.Name)
+	}
 	var last error
 	for range 3 {
-		err := r.writeStatusKeepingSpec(ctx, policy)
-		if err == nil {
-			return nil
-		}
-		last = err
-		if !apierrors.IsConflict(err) {
+		var stored attunev1alpha1.AttunePolicy
+		if err := reader.Get(ctx, client.ObjectKeyFromObject(policy), &stored); err != nil {
 			return err
 		}
-		var fresh attunev1alpha1.AttunePolicy
-		if getErr := r.liveReader().Get(ctx, client.ObjectKeyFromObject(policy), &fresh); getErr != nil {
-			return getErr
+		missing := historyRowsNotPresent(stored.Status.ResizeHistory, hist)
+		if stored.Status.ResizeConfirmState == state && len(missing) == 0 {
+			policy.ResourceVersion = stored.ResourceVersion
+			return nil
 		}
-		policy.ResourceVersion = fresh.ResourceVersion
-		policy.Status.ResizeConfirmState = state
-		policy.Status.ResizeHistory = append([]attunev1alpha1.ResizeHistoryEntry(nil), hist...)
+		stored.Status.ResizeHistory = appendHistory(stored.Status.ResizeHistory, missing, maxHistoryEntries)
+		stored.Status.ResizeConfirmState = state
+		if err := r.writeStatusKeepingSpec(ctx, &stored); err != nil {
+			last = err
+			if apierrors.IsConflict(err) {
+				continue
+			}
+			return err
+		}
+		// The reconcile object is still filling Workloads. Copying the
+		// stored status back would replace that block.
+		policy.ResourceVersion = stored.ResourceVersion
+		return nil
 	}
 	if last == nil {
 		last = fmt.Errorf("resize confirm status was not stored on %s/%s", policy.Namespace, policy.Name)
