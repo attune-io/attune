@@ -42,6 +42,7 @@ import (
 	"github.com/attune-io/attune/internal/cluster"
 	rsmetrics "github.com/attune-io/attune/internal/metrics"
 	"github.com/attune-io/attune/internal/operatormetrics"
+	"github.com/attune-io/attune/internal/resize"
 )
 
 func TestUnrestoredDeferredRevertDoesNotRefundUntilRecorded(t *testing.T) {
@@ -358,13 +359,18 @@ func TestReconcile_ConfirmStoreFailureStampsCooldownOnNextCycle(t *testing.T) {
 	cpu, _ := successPairCount(stored.Status.ResizeHistory, "api-server")
 	assert.Equal(t, 1, cpu, "the in-place success must be stored")
 	assert.Equal(t, int32(0), stored.Status.Workloads.Resized, "a confirm failure must not publish the half-built Resized count")
-	assert.NotEmpty(t, stored.Annotations[lastResizeAnnotationKey("api-server")])
+	assert.Equal(t, now.UTC().Format(time.RFC3339), stored.Annotations[lastResizeAnnotationKey("api-server")])
 	assert.Contains(t, stored.Status.ResizeConfirmState, hold.Name)
 	okLive, getErr := r.Clientset.CoreV1().Pods(okPod.Namespace).Get(context.Background(), okPod.Name, metav1.GetOptions{})
 	require.NoError(t, getErr)
 	okCPU := okLive.Spec.Containers[0].Resources.Requests.Cpu().MilliValue()
 	assert.Greater(t, okCPU, int64(100), "the preempt-never pod must have been resized once")
 
+	// Put the landed CPU back under the recommendation. AtTarget would hide
+	// a cooldown check that ignores the stamp.
+	okLive.Spec.Containers[0].Resources.Requests[corev1.ResourceCPU] = preemptionQty(t, "100m")
+	_, getErr = r.Clientset.CoreV1().Pods(okPod.Namespace).Update(context.Background(), okLive, metav1.UpdateOptions{})
+	require.NoError(t, getErr)
 	deny.Store(false)
 	cs := r.Clientset.(*kubefake.Clientset)
 	cs.ClearActions()
@@ -372,7 +378,7 @@ func TestReconcile_ConfirmStoreFailureStampsCooldownOnNextCycle(t *testing.T) {
 	require.NoError(t, err)
 	okAgain, getErr := cs.CoreV1().Pods(okPod.Namespace).Get(context.Background(), okPod.Name, metav1.GetOptions{})
 	require.NoError(t, getErr)
-	assert.Equal(t, okCPU, okAgain.Spec.Containers[0].Resources.Requests.Cpu().MilliValue())
+	assert.Equal(t, int64(100), okAgain.Spec.Containers[0].Resources.Requests.Cpu().MilliValue())
 	for _, action := range cs.Actions() {
 		if action.GetVerb() != "update" || action.GetSubresource() != "resize" {
 			continue
@@ -386,4 +392,129 @@ func TestReconcile_ConfirmStoreFailureStampsCooldownOnNextCycle(t *testing.T) {
 			assert.NotEqual(t, okPod.Name, obj.Name, "cooldown must block another apply of the landed resize")
 		}
 	}
+}
+
+func TestPersistConfirmOutcomeReadsLiveResourceVersion(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 28, 16, 0, 0, 0, time.UTC)
+	policy := newTestPolicy("confirm-live-read", "default")
+	scheme := testScheme()
+	base := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(policy).
+		WithStatusSubresource(&attunev1alpha1.AttunePolicy{}).
+		Build()
+	r := NewAttunePolicyReconciler()
+	r.Client = stalePolicyGetClient{Client: base}
+	r.APIReader = base
+	r.Scheme = scheme
+	r.SetNowFunc(func() time.Time { return now })
+	ctx := withResizeCycle(context.Background())
+	noteConfirmStoreErr(ctx, errors.New("wake list"))
+	policy.Status.Workloads.Resized = 5
+	policy.Status.ResizeConfirmState = "[]"
+	history := []attunev1alpha1.ResizeHistoryEntry{{
+		Timestamp: metav1.NewTime(now),
+		Workload:  "api-server",
+		Container: "main",
+		Resource:  "cpu",
+		From:      "100m",
+		To:        "200m",
+		Method:    resize.MethodInPlace,
+		Result:    attunev1alpha1.ResizeResultSuccess,
+	}}
+	key := types.NamespacedName{Name: policy.Name, Namespace: policy.Namespace}
+	err := r.finishConfirmStoreFailure(ctx, policy, key, history)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "storing resize confirm")
+	var stored attunev1alpha1.AttunePolicy
+	require.NoError(t, base.Get(context.Background(), key, &stored))
+	cpu, _ := successPairCount(stored.Status.ResizeHistory, "api-server")
+	assert.Equal(t, 1, cpu, "live read must store the success row despite a stale cache resourceVersion")
+	assert.Equal(t, int32(0), stored.Status.Workloads.Resized)
+	assert.Equal(t, now.UTC().Format(time.RFC3339), stored.Annotations[lastResizeAnnotationKey("api-server")])
+}
+
+type stalePolicyGetClient struct {
+	client.Client
+}
+
+func (c stalePolicyGetClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if err := c.Client.Get(ctx, key, obj, opts...); err != nil {
+		return err
+	}
+	if policy, ok := obj.(*attunev1alpha1.AttunePolicy); ok {
+		policy.ResourceVersion = "1"
+		policy.Status.ResizeHistory = nil
+		policy.Status.ResizeConfirmState = ""
+	}
+	return nil
+}
+
+func TestReconcile_FailedConfirmStatusFlushesRevertAndRefundsOnce(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 28, 17, 0, 0, 0, time.UTC)
+	const workload = "flush-revert-app"
+	pod := reviewGrowPod(t, "800m", "800m")
+	reviewDeferred(pod)
+	pod.UID = "flush-pod"
+	policy := newTestPolicy("confirm-status-flush", "default")
+	policy.Spec.UpdateStrategy.Type = attunev1alpha1.UpdateTypeRecommend
+	policy.Spec.UpdateStrategy.AutoRevert = boolPtr(false)
+	rate := preemptionQty(t, "1")
+	policy.Spec.UpdateStrategy.MaxCPUIncreasePerMinute = &rate
+	entry := reviewEntry(t, pod, "400m", "800m")
+	entry.Workload = workload
+	entry.ResizedAt = now.Add(-time.Second)
+	require.NoError(t, writeEntriesForTest(policy, []resizeConfirmEntry{entry}))
+	deploy := newTestDeployment("api-server", "default", map[string]string{"app": "api-server"})
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default"}}
+	var blocked atomic.Bool
+	scheme := testScheme()
+	base := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(ns, policy, deploy, pod).
+		WithStatusSubresource(&attunev1alpha1.AttunePolicy{}).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourceUpdate: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				if subResourceName == "status" {
+					if pol, ok := obj.(*attunev1alpha1.AttunePolicy); ok && len(pol.Status.ResizeHistory) > 0 && blocked.CompareAndSwap(false, true) {
+						return errors.New("confirm status denied")
+					}
+				}
+				return c.Status().Update(ctx, obj, opts...)
+			},
+		}).Build()
+	r := NewAttunePolicyReconciler()
+	r.Client = base
+	r.Scheme = scheme
+	r.MetricsFactory = mockMetricsFactory(&mockCollector{
+		queryRangeFunc: func(context.Context, string, time.Time, time.Time, time.Duration) ([]rsmetrics.Sample, error) {
+			return generateSamples(60, 0.1), nil
+		},
+	})
+	r.RequeueJitter = 0
+	r.Clientset = kubefake.NewSimpleClientset(pod.DeepCopy())
+	r.Capabilities = &cluster.Capabilities{Major: 1, Minor: 38, SchedulerResizePreemption: true}
+	r.SetNowFunc(func() time.Time { return now })
+	bucket := r.sharedIncreaseRateBucket(policy)
+	require.NotNil(t, bucket)
+	require.True(t, bucket.tryDraw(400, 0, now))
+	assert.Equal(t, int64(600), bucket.cpu)
+	before := promtestutil.ToFloat64(operatormetrics.ResizePreemptionRefusedTotal.WithLabelValues(policy.Namespace, policy.Name))
+	key := types.NamespacedName{Name: policy.Name, Namespace: policy.Namespace}
+
+	_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: key})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "storing resize confirm")
+	var stored attunev1alpha1.AttunePolicy
+	require.NoError(t, base.Get(context.Background(), key, &stored))
+	assert.Equal(t, 1, revertedPairCount(stored.Status.ResizeHistory, workload), "in-memory revert rows must be flushed")
+	assert.Equal(t, int64(1000), bucket.cpu)
+	assert.Equal(t, before+1, promtestutil.ToFloat64(operatormetrics.ResizePreemptionRefusedTotal.WithLabelValues(policy.Namespace, policy.Name)))
+
+	_, err = r.Reconcile(context.Background(), ctrl.Request{NamespacedName: key})
+	require.NoError(t, err)
+	assert.Equal(t, int64(1000), bucket.cpu, "the same pod is not refunded twice")
+	assert.Equal(t, before+1, promtestutil.ToFloat64(operatormetrics.ResizePreemptionRefusedTotal.WithLabelValues(policy.Namespace, policy.Name)))
+	require.NoError(t, base.Get(context.Background(), key, &stored))
+	assert.Equal(t, 1, revertedPairCount(stored.Status.ResizeHistory, workload))
 }
