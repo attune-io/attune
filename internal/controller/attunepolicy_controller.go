@@ -744,9 +744,11 @@ func (r *AttunePolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	// while every workload is cooling, and a Deferred condition does not
 	// enqueue the policy. The pending annotation is the only record.
 	var confirmSucceeded bool
+	var confirmHist []attunev1alpha1.ResizeHistoryEntry
 	if r.Clientset != nil {
 		hist, ok := r.reconcileResizeConfirm(ctx, &policy, workloads)
 		confirmSucceeded = ok
+		confirmHist = hist
 		if len(hist) > 0 {
 			// The confirm status write already included these rows. Do not append them again.
 			policy.Status.ResizeHistory = appendHistory(policy.Status.ResizeHistory, historyRowsNotPresent(policy.Status.ResizeHistory, hist), maxHistoryEntries)
@@ -798,7 +800,7 @@ func (r *AttunePolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	// skip resize. Do not abort mid-PromQL.
 	// A confirm wake-list failure is already recorded. Do not start
 	// another resize in this cycle.
-	if err := r.finishConfirmStoreFailure(ctx, &policy, req.NamespacedName, nil, allCooling, startTime); err != nil {
+	if err := r.finishConfirmStoreFailure(ctx, &policy, req.NamespacedName, confirmHist); err != nil {
 		return ctrl.Result{}, err
 	}
 	if isResizeMode(mode) && !allCooling && withinWindow &&
@@ -818,7 +820,7 @@ func (r *AttunePolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			r.retuneHPAAfterResize(ctx, &policy, mode, history, recommendations, hpaList.Items, podsByWorkload)
 		}
 	}
-	if err := r.finishConfirmStoreFailure(ctx, &policy, req.NamespacedName, cycleResizeHistory, allCooling && newResizedCount == 0, startTime); err != nil {
+	if err := r.finishConfirmStoreFailure(ctx, &policy, req.NamespacedName, cycleResizeHistory); err != nil {
 		return ctrl.Result{}, err
 	}
 	var shrinkWaiting bool

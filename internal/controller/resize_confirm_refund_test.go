@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"sync/atomic"
@@ -32,11 +33,14 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	clienttesting "k8s.io/client-go/testing"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	attunev1alpha1 "github.com/attune-io/attune/api/v1alpha1"
 	"github.com/attune-io/attune/internal/cluster"
+	rsmetrics "github.com/attune-io/attune/internal/metrics"
 	"github.com/attune-io/attune/internal/operatormetrics"
 )
 
@@ -234,7 +238,7 @@ func TestConfirmStoreFailureKeepsAppliedHistoryAndSkipsNextResize(t *testing.T) 
 	require.Error(t, resizeCycleErr(ctx))
 	policy.Status.ResizeHistory = appendHistory(policy.Status.ResizeHistory, history, maxHistoryEntries)
 	key := types.NamespacedName{Name: policy.Name, Namespace: policy.Namespace}
-	err := r.finishConfirmStoreFailure(ctx, policy, key, history, false, now)
+	err := r.finishConfirmStoreFailure(ctx, policy, key, history)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "storing resize confirm")
 	var stored attunev1alpha1.AttunePolicy
@@ -254,4 +258,132 @@ func TestConfirmStoreFailureKeepsAppliedHistoryAndSkipsNextResize(t *testing.T) 
 	assert.Equal(t, 0, count)
 	assert.Empty(t, again)
 	assert.Equal(t, 0, preemptionResizeUpdates(cs), "a failed confirm store must not start another resize")
+}
+
+func TestTwoReplicaDeferredRevertRefundsEachPodOnce(t *testing.T) {
+	t.Parallel()
+	const workload = "two-replica-app"
+	at := time.Date(2026, 12, 28, 11, 0, 0, 0, time.UTC)
+	podA := reviewGrowPod(t, "800m", "800m")
+	podA.UID = "uid-a"
+	reviewDeferred(podA)
+	podB := podA.DeepCopy()
+	podB.Name = "api-server-abc-2"
+	podB.UID = "uid-b"
+	policy := reviewPolicy("two-replica-refund")
+	rate := preemptionQty(t, "1")
+	policy.Spec.UpdateStrategy.MaxCPUIncreasePerMinute = &rate
+	entryA := reviewEntry(t, podA, "400m", "800m")
+	entryA.Workload = workload
+	entryA.ResizedAt = at
+	entryB := reviewEntry(t, podB, "400m", "800m")
+	entryB.Workload = workload
+	entryB.ResizedAt = at
+	require.NoError(t, writeEntriesForTest(policy, []resizeConfirmEntry{entryA, entryB}))
+	r, _ := reviewConfirmReconciler(t, policy, podA, podB.DeepCopy())
+	r.SetNowFunc(func() time.Time { return at })
+	bucket := r.sharedIncreaseRateBucket(policy)
+	require.NotNil(t, bucket)
+	require.True(t, bucket.tryDraw(800, 0, at))
+	assert.Equal(t, int64(200), bucket.cpu)
+	before := promtestutil.ToFloat64(operatormetrics.ResizePreemptionRefusedTotal.WithLabelValues(policy.Namespace, policy.Name))
+
+	_, confirmed := r.reconcileResizeConfirm(context.Background(), policy, []client.Object{preemptionDeploy()})
+	assert.False(t, confirmed)
+	key := types.NamespacedName{Name: policy.Name, Namespace: policy.Namespace}
+	var stored attunev1alpha1.AttunePolicy
+	require.NoError(t, r.Get(context.Background(), key, &stored))
+	assert.Equal(t, 1, revertedPairCount(stored.Status.ResizeHistory, workload), "sibling pods share one history row")
+	assert.Equal(t, before+2, promtestutil.ToFloat64(operatormetrics.ResizePreemptionRefusedTotal.WithLabelValues(policy.Namespace, policy.Name)))
+	assert.Equal(t, int64(1000), bucket.cpu, "each pod's draw is refunded once")
+
+	_, _ = r.reconcileResizeConfirm(context.Background(), &stored, []client.Object{preemptionDeploy()})
+	assert.Equal(t, before+2, promtestutil.ToFloat64(operatormetrics.ResizePreemptionRefusedTotal.WithLabelValues(policy.Namespace, policy.Name)))
+	assert.Equal(t, int64(1000), bucket.cpu)
+}
+
+func TestReconcile_ConfirmStoreFailureStampsCooldownOnNextCycle(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 28, 15, 0, 0, 0, time.UTC)
+	hold := newResizePod("api-server", "100m", "64Mi", "1000m", "1Gi")
+	hold.Name = "api-server-hold"
+	okPod := hold.DeepCopy()
+	okPod.Name = "api-server-ok"
+	never := corev1.PreemptNever
+	okPod.Spec.PreemptionPolicy = &never
+	policy := newTestPolicy("confirm-reconcile-stamp", "default")
+	policy.Spec.UpdateStrategy.Type = attunev1alpha1.UpdateTypeAuto
+	policy.Spec.UpdateStrategy.AutoRevert = boolPtr(false)
+	policy.Spec.CPU.MaxChangePercent = int32Ptr(100)
+	policy.Spec.UpdateStrategy.Cooldown = &metav1.Duration{Duration: time.Hour}
+	deploy := newTestDeployment("api-server", "default", map[string]string{"app": "api-server"})
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default"}}
+	var deny atomic.Bool
+	deny.Store(true)
+	scheme := testScheme()
+	base := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(ns, policy, deploy, hold, okPod).
+		WithStatusSubresource(&attunev1alpha1.AttunePolicy{}).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				if _, isPolicy := obj.(*attunev1alpha1.AttunePolicy); isPolicy && deny.Load() {
+					raw, err := patch.Data(obj)
+					if err == nil && bytes.Contains(raw, []byte(annotationResizeConfirmPending)) {
+						return errors.New("confirm annotation denied")
+					}
+				}
+				return c.Patch(ctx, obj, patch, opts...)
+			},
+		}).Build()
+	r := NewAttunePolicyReconciler()
+	r.Client = base
+	r.Scheme = scheme
+	r.MetricsFactory = mockMetricsFactory(&mockCollector{
+		queryRangeFunc: func(context.Context, string, time.Time, time.Time, time.Duration) ([]rsmetrics.Sample, error) {
+			return generateSamples(200, 0.5), nil
+		},
+	})
+	r.RequeueJitter = 0
+	r.Clientset = kubefake.NewSimpleClientset(hold.DeepCopy(), okPod.DeepCopy())
+	r.Capabilities = &cluster.Capabilities{Major: 1, Minor: 38, SchedulerResizePreemption: true}
+	r.SetNowFunc(func() time.Time { return now })
+	key := types.NamespacedName{Name: policy.Name, Namespace: policy.Namespace}
+	req := ctrl.Request{NamespacedName: key}
+
+	_, err := r.Reconcile(context.Background(), req)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "storing resize confirm")
+	var stored attunev1alpha1.AttunePolicy
+	require.NoError(t, r.Get(context.Background(), key, &stored))
+	cpu, _ := successPairCount(stored.Status.ResizeHistory, "api-server")
+	assert.Equal(t, 1, cpu, "the in-place success must be stored")
+	assert.Equal(t, int32(0), stored.Status.Workloads.Resized, "a confirm failure must not publish the half-built Resized count")
+	assert.NotEmpty(t, stored.Annotations[lastResizeAnnotationKey("api-server")])
+	assert.Contains(t, stored.Status.ResizeConfirmState, hold.Name)
+	okLive, getErr := r.Clientset.CoreV1().Pods(okPod.Namespace).Get(context.Background(), okPod.Name, metav1.GetOptions{})
+	require.NoError(t, getErr)
+	okCPU := okLive.Spec.Containers[0].Resources.Requests.Cpu().MilliValue()
+	assert.Greater(t, okCPU, int64(100), "the preempt-never pod must have been resized once")
+
+	deny.Store(false)
+	cs := r.Clientset.(*kubefake.Clientset)
+	cs.ClearActions()
+	_, err = r.Reconcile(context.Background(), req)
+	require.NoError(t, err)
+	okAgain, getErr := cs.CoreV1().Pods(okPod.Namespace).Get(context.Background(), okPod.Name, metav1.GetOptions{})
+	require.NoError(t, getErr)
+	assert.Equal(t, okCPU, okAgain.Spec.Containers[0].Resources.Requests.Cpu().MilliValue())
+	for _, action := range cs.Actions() {
+		if action.GetVerb() != "update" || action.GetSubresource() != "resize" {
+			continue
+		}
+		upd, isUpdate := action.(clienttesting.UpdateAction)
+		if !isUpdate {
+			continue
+		}
+		obj, isPod := upd.GetObject().(*corev1.Pod)
+		if isPod {
+			assert.NotEqual(t, okPod.Name, obj.Name, "cooldown must block another apply of the landed resize")
+		}
+	}
 }
