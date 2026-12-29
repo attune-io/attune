@@ -842,7 +842,9 @@ func (r *AttunePolicyReconciler) revertUnconfirmedGrow(ctx context.Context, entr
 			c.Resources = *entry.Original.DeepCopy()
 		}
 		intended = envelopeForPreemptionRevert(entry)
-		updated.Spec.Resources = intended
+		if intended != nil {
+			updated.Spec.Resources = intended
+		}
 		_, updateErr := r.Clientset.CoreV1().Pods(entry.Namespace).UpdateResize(ctx, entry.Name, updated, metav1.UpdateOptions{})
 		return updateErr
 	})
@@ -859,7 +861,7 @@ func (r *AttunePolicyReconciler) revertUnconfirmedGrow(ctx context.Context, entr
 	if getErr != nil {
 		return false, true, getErr
 	}
-	restored = !requestAboveOriginal(fresh, entry) && envelopeEqual(fresh.Spec.Resources, intended)
+	restored = !requestAboveOriginal(fresh, entry) && (intended == nil || envelopeEqual(fresh.Spec.Resources, intended))
 	return restored, true, nil
 }
 
@@ -881,7 +883,7 @@ func (r *AttunePolicyReconciler) finishPreemptionEnvelope(ctx context.Context, e
 			return errPreemptionNoWrite
 		}
 		intended = envelopeForPreemptionRevert(entry)
-		if envelopeEqual(fresh.Spec.Resources, intended) {
+		if intended == nil || envelopeEqual(fresh.Spec.Resources, intended) {
 			return nil
 		}
 		pod := fresh.DeepCopy()
@@ -909,7 +911,7 @@ func (r *AttunePolicyReconciler) finishPreemptionEnvelope(ctx context.Context, e
 	if fresh.UID != entry.UID {
 		return false, wrote, errConfirmDrop
 	}
-	return !requestAboveOriginal(fresh, entry) && envelopeEqual(fresh.Spec.Resources, intended), wrote, nil
+	return !requestAboveOriginal(fresh, entry) && (intended == nil || envelopeEqual(fresh.Spec.Resources, intended)), wrote, nil
 }
 
 func containerAtOriginal(pod *corev1.Pod, entry resizeConfirmEntry) bool {

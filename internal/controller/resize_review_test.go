@@ -240,6 +240,24 @@ func TestResizeConfirmSnapshotCannotRaiseEnvelope(t *testing.T) {
 	}
 }
 
+func TestResizeConfirmNilPreRaiseKeepsEnvelope(t *testing.T) {
+	t.Parallel()
+	pod := reviewGrowPod(t, "800m", "800m")
+	reviewDeferred(pod)
+	policy := reviewPolicy("confirm-nil-preraise")
+	entry := reviewEntry(t, pod, "400m", "800m")
+	entry.PreRaise = nil
+	require.NoError(t, writeEntriesForTest(policy, []resizeConfirmEntry{entry}))
+	r, cs := reviewConfirmReconciler(t, policy, pod)
+	_, confirmed := r.reconcileResizeConfirm(context.Background(), policy, []client.Object{preemptionDeploy()})
+	assert.False(t, confirmed)
+	live, err := cs.CoreV1().Pods(pod.Namespace).Get(context.Background(), pod.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.True(t, live.Spec.Containers[0].Resources.Requests.Cpu().Equal(preemptionQty(t, "400m")))
+	require.NotNil(t, live.Spec.Resources)
+	assert.True(t, live.Spec.Resources.Requests.Cpu().Equal(preemptionQty(t, "800m")), "got %s", live.Spec.Resources.Requests.Cpu().String())
+}
+
 func TestResizeConfirmSnapshotCoveringRequestRestoresPreRaise(t *testing.T) {
 	t.Parallel()
 	pod := reviewGrowPod(t, "500m", "500m")
