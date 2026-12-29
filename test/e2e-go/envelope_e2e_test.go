@@ -21,6 +21,7 @@ package e2e_go
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 
@@ -216,7 +217,7 @@ func TestE2E_PodLevelEnvelope_ShrinksSlack(t *testing.T) {
 
 	// shrinkOneEnvelope does not write while ResizeApplyOutstanding is set.
 	// The reconcile caps that follow-up at one minute.
-	waitForEnvelopeShrink(t, policyName, ns, appName, startCPU, startMem, want, time.Minute+2*time.Minute)
+	waitForEnvelopeShrink(t, policyName, ns, appName, live.Name, startCPU, startMem, want, time.Minute+2*time.Minute)
 }
 
 func runningAppPod(t *testing.T, app, namespace string) *corev1.Pod {
@@ -438,7 +439,7 @@ func waitForEnvelopeSkip(t *testing.T, policyName, namespace, app string, startC
 	}
 }
 
-func waitForEnvelopeShrink(t *testing.T, policyName, namespace, app string, startCPU, startMem resource.Quantity, want *corev1.ResourceRequirements, timeout time.Duration) {
+func waitForEnvelopeShrink(t *testing.T, policyName, namespace, app, podName string, startCPU, startMem resource.Quantity, want *corev1.ResourceRequirements, timeout time.Duration) {
 	t.Helper()
 	require.NotNil(t, want)
 	require.NotNil(t, want.Requests)
@@ -457,35 +458,43 @@ func waitForEnvelopeShrink(t *testing.T, policyName, namespace, app string, star
 		if listErr != nil {
 			return false, nil
 		}
+		var pod *corev1.Pod
 		for i := range pods.Items {
-			pod := &pods.Items[i]
-			if pod.Status.Phase != corev1.PodRunning || pod.DeletionTimestamp != nil {
-				continue
+			if pods.Items[i].Name == podName {
+				pod = &pods.Items[i]
+				break
 			}
+		}
+		if pod != nil {
 			cpu, mem, ok := appRequests(pod)
 			if !ok || cpu.Cmp(startCPU) != 0 || mem.Cmp(startMem) != 0 {
-				continue
+				gotCPU, gotMem := "<missing>", "<missing>"
+				if ok {
+					gotCPU, gotMem = cpu.String(), mem.String()
+				}
+				return false, fmt.Errorf("pod %s phase=%s app container requests are cpu=%s mem=%s, start cpu=%s mem=%s",
+					pod.Name, pod.Status.Phase, gotCPU, gotMem, startCPU.String(), startMem.String())
 			}
-			if pod.Spec.Resources == nil {
-				continue
+			if pod.Status.Phase == corev1.PodRunning && pod.DeletionTimestamp == nil && pod.Spec.Resources != nil {
+				envCPU := pod.Spec.Resources.Requests.Cpu()
+				envMem := pod.Spec.Resources.Requests.Memory()
+				if envCPU.Cmp(wantCPU) == 0 && envMem.Cmp(wantMem) == 0 {
+					t.Logf("pod %s container cpu=%s mem=%s envelope cpu=%s mem=%s",
+						pod.Name, cpu.String(), mem.String(), envCPU.String(), envMem.String())
+					return true, nil
+				}
 			}
-			envCPU := pod.Spec.Resources.Requests.Cpu()
-			envMem := pod.Spec.Resources.Requests.Memory()
-			if envCPU.Cmp(wantCPU) != 0 || envMem.Cmp(wantMem) != 0 {
-				continue
-			}
-			t.Logf("pod %s container cpu=%s mem=%s envelope cpu=%s mem=%s",
-				pod.Name, cpu.String(), mem.String(), envCPU.String(), envMem.String())
-			return true, nil
 		}
 		if time.Since(lastDiag) > 30*time.Second {
 			lastDiag = time.Now()
+			t.Logf("expected envelope cpu=%s mem=%s", wantCPU.String(), wantMem.String())
 			logPolicyExplanationState(t, policyName, namespace)
 			logEnvelopePods(t, pods)
 		}
 		return false, nil
 	})
 	if err != nil {
+		t.Logf("expected envelope cpu=%s mem=%s", wantCPU.String(), wantMem.String())
 		logPolicyExplanationState(t, policyName, namespace)
 		if pods, listErr := clientset.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{
 			LabelSelector: "app=" + app,
@@ -495,7 +504,7 @@ func waitForEnvelopeShrink(t *testing.T, policyName, namespace, app string, star
 			logEnvelopePods(t, pods)
 		}
 	}
-	require.NoError(t, err, "envelope requests did not shrink to the ShrinkEnvelope result while container requests stayed at start")
+	require.NoError(t, err, "envelope requests did not shrink to cpu=%s mem=%s", wantCPU.String(), wantMem.String())
 }
 
 func logEnvelopePods(t *testing.T, pods *corev1.PodList) {
