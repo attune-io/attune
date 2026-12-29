@@ -1448,36 +1448,6 @@ func (r *AttunePolicyReconciler) releaseConfirmMemoryIfLive(ctx context.Context,
 	}
 }
 
-func (r *AttunePolicyReconciler) livePolicy(ctx context.Context, policy *attunev1alpha1.AttunePolicy) *attunev1alpha1.AttunePolicy {
-	if r == nil || policy == nil {
-		return nil
-	}
-	reader := r.liveReader()
-	if reader == nil {
-		return nil
-	}
-	var live attunev1alpha1.AttunePolicy
-	if err := reader.Get(ctx, client.ObjectKeyFromObject(policy), &live); err != nil {
-		return nil
-	}
-	return &live
-}
-
-func (r *AttunePolicyReconciler) liveConfirmHistory(ctx context.Context, policy *attunev1alpha1.AttunePolicy) []attunev1alpha1.ResizeHistoryEntry {
-	if r == nil || policy == nil {
-		return nil
-	}
-	reader := r.liveReader()
-	if reader == nil {
-		return nil
-	}
-	var live attunev1alpha1.AttunePolicy
-	if err := reader.Get(ctx, client.ObjectKeyFromObject(policy), &live); err != nil {
-		return nil
-	}
-	return live.Status.ResizeHistory
-}
-
 func (r *AttunePolicyReconciler) clearConfirmMemory(policy *attunev1alpha1.AttunePolicy) {
 	if r == nil || policy == nil {
 		return
