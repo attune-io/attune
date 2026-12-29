@@ -637,15 +637,7 @@ func (m *Monitor) RevertPod(ctx context.Context, record ResizeRecord) error {
 		// is false there, so the revert keeps the higher limit and can
 		// succeed. On 1.34 and newer the same flag is true and the
 		// original lower limit is restored.
-		revertTarget, revertMeta := resize.ResolveAppliedTarget(resize.ResolveInput{
-			Target:                     record.OriginalResources,
-			Pod:                        pod,
-			Container:                  record.Container,
-			AllowInPlaceMemoryDecrease: m.AllowInPlaceMemoryDecrease,
-		})
-		if live, ok := containerResources(pod, record.Container); ok {
-			revertTarget = resize.RaiseInheritedLimitToRequest(live, record.OriginalResources, revertTarget)
-		}
+		revertTarget, revertMeta := resize.AppliedRevertTarget(pod, record.Container, record.OriginalResources, m.AllowInPlaceMemoryDecrease)
 		if revertMeta.GuaranteedRequestRaised {
 			m.logger.Info("Memory request raised to match clamped limit for Guaranteed QoS revert",
 				"pod", record.PodName, "namespace", record.Namespace,
@@ -777,23 +769,6 @@ func envelopeRequestString(env *corev1.ResourceRequirements, res corev1.Resource
 		return ""
 	}
 	return q.String()
-}
-
-func containerResources(pod *corev1.Pod, name string) (corev1.ResourceRequirements, bool) {
-	if pod == nil {
-		return corev1.ResourceRequirements{}, false
-	}
-	for _, c := range pod.Spec.InitContainers {
-		if c.Name == name {
-			return c.Resources, true
-		}
-	}
-	for _, c := range pod.Spec.Containers {
-		if c.Name == name {
-			return c.Resources, true
-		}
-	}
-	return corev1.ResourceRequirements{}, false
 }
 
 // podGetter is the pod read used to confirm a revert.

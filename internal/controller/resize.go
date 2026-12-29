@@ -538,6 +538,10 @@ func (r *AttunePolicyReconciler) executeResizes(
 		logger.Info("No clientset configured, skipping resize execution")
 		return 0, nil
 	}
+	if resizeCycleErr(ctx) != nil {
+		logger.Info("skipping resize; confirm store failed")
+		return 0, nil
+	}
 	ctx = r.contextWithPreemption(ctx, policy)
 	confirmBatch := &resizeConfirmBatch{}
 

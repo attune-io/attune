@@ -289,6 +289,136 @@ func resizeCycleErr(ctx context.Context) error {
 	return st.confirmErr
 }
 
+// finishConfirmStoreFailure returns the confirm-store error. History and
+// ResizeConfirmState are merged onto the stored status. The in-memory
+// policy still has a partial Workloads block, so it is not written.
+// Successful in-place rows from this cycle are stamped before the return.
+func (r *AttunePolicyReconciler) finishConfirmStoreFailure(
+	ctx context.Context,
+	policy *attunev1alpha1.AttunePolicy,
+	key types.NamespacedName,
+	history []attunev1alpha1.ResizeHistoryEntry,
+) error {
+	err := resizeCycleErr(ctx)
+	if err == nil {
+		return nil
+	}
+	if r != nil && policy != nil {
+		if statusErr := r.persistConfirmOutcome(ctx, policy, key, history); statusErr != nil {
+			return fmt.Errorf("updating status: %w", statusErr)
+		}
+		// The flush may be the write that first makes a Reverted row durable.
+		// Count and refund that pod once, now that a live Get can see it.
+		r.observeDurableConfirm(ctx, policy, key)
+		if stampErr := r.stampSuccessfulResizeTime(ctx, policy, history); stampErr != nil {
+			return fmt.Errorf("marking resize time: %w", stampErr)
+		}
+	}
+	return fmt.Errorf("storing resize confirm: %w", err)
+}
+
+// observeDurableConfirm refunds and counts rows the flush just stored.
+// A live Get that fails leaves the pending list for the next reconcile.
+func (r *AttunePolicyReconciler) observeDurableConfirm(ctx context.Context, policy *attunev1alpha1.AttunePolicy, key types.NamespacedName) {
+	if r == nil || policy == nil {
+		return
+	}
+	reader := r.liveReader()
+	if reader == nil {
+		return
+	}
+	var live attunev1alpha1.AttunePolicy
+	if err := reader.Get(ctx, key, &live); err != nil {
+		return
+	}
+	r.observePendingConfirm(policy, &live)
+	r.observePendingRevert(policy, &live)
+	if live.Status.ResizeConfirmState == policy.Status.ResizeConfirmState {
+		r.rememberConfirm(policy, decodeConfirmState(live.Status.ResizeConfirmState))
+	}
+}
+
+// persistConfirmOutcome writes only resize history and ResizeConfirmState
+// onto the object already stored. Workloads counters and conditions stay
+// as they were.
+func (r *AttunePolicyReconciler) persistConfirmOutcome(
+	ctx context.Context,
+	policy *attunev1alpha1.AttunePolicy,
+	key types.NamespacedName,
+	history []attunev1alpha1.ResizeHistoryEntry,
+) error {
+	if r == nil || r.Client == nil || policy == nil {
+		return fmt.Errorf("writing resize confirm status: no client")
+	}
+	wantState := policy.Status.ResizeConfirmState
+	add := append([]attunev1alpha1.ResizeHistoryEntry{}, history...)
+	// The informer cache can still show the resourceVersion from before
+	// writeConfirmStatus. A merge onto that object 409s until the watch
+	// catches up, and the success rows never land.
+	reader := r.liveReader()
+	if reader == nil {
+		return fmt.Errorf("writing resize confirm status on %s/%s: no client", policy.Namespace, policy.Name)
+	}
+	var last error
+	for range 3 {
+		var stored attunev1alpha1.AttunePolicy
+		if err := reader.Get(ctx, key, &stored); err != nil {
+			return err
+		}
+		writeState := wantState
+		if !r.refundArmedForConfirmDrop(policy, stored.Status.ResizeConfirmState, writeState) {
+			// Dropping the pod without a pending or counted refund loses
+			// the per-minute tokens. Leave the stored confirm set in place.
+			writeState = stored.Status.ResizeConfirmState
+		}
+		merged := appendHistory(stored.Status.ResizeHistory, historyRowsNotPresent(stored.Status.ResizeHistory, add), maxHistoryEntries)
+		if stored.Status.ResizeConfirmState == writeState && len(historyRowsNotPresent(stored.Status.ResizeHistory, add)) == 0 {
+			policy.ResourceVersion = stored.ResourceVersion
+			return nil
+		}
+		stored.Status.ResizeHistory = merged
+		stored.Status.ResizeConfirmState = writeState
+		if err := r.writeStatusKeepingSpec(ctx, &stored); err != nil {
+			last = err
+			if apierrors.IsConflict(err) {
+				continue
+			}
+			return err
+		}
+		policy.ResourceVersion = stored.ResourceVersion
+		return nil
+	}
+	if last == nil {
+		last = fmt.Errorf("resize confirm status was not stored on %s/%s", policy.Namespace, policy.Name)
+	}
+	return last
+}
+
+// stampSuccessfulResizeTime sets attune.io/last-resize-time for workloads
+// with a successful in-place row in this cycle. Cooldown reads that stamp,
+// not status.resizeHistory.
+func (r *AttunePolicyReconciler) stampSuccessfulResizeTime(ctx context.Context, policy *attunev1alpha1.AttunePolicy, history []attunev1alpha1.ResizeHistoryEntry) error {
+	if r == nil || policy == nil || len(history) == 0 {
+		return nil
+	}
+	seen := map[string]struct{}{}
+	var names []string
+	for _, h := range history {
+		if !isSuccessfulInPlaceHistory(h) || h.Workload == "" {
+			continue
+		}
+		if _, ok := seen[h.Workload]; ok {
+			continue
+		}
+		seen[h.Workload] = struct{}{}
+		names = append(names, h.Workload)
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	return r.markResizeTime(ctx, policy, names...)
+}
+
 // observeSubmittedResize runs the one Get after UpdateResize. Success is
 // not recorded here. A Deferred increase is reverted before tracking is written.
 func (r *AttunePolicyReconciler) observeSubmittedResize(
@@ -317,15 +447,20 @@ func (r *AttunePolicyReconciler) observeSubmittedResize(
 		if revErr != nil {
 			logger.Error(revErr, "Failed to revert deferred grow", "pod", pod.Name, "container", entry.Container)
 		}
-		if wrote {
+		if wrote && !restored {
+			// The follow-up Get still shows the grow, or the pre-raise
+			// envelope is missing. Counting or refunding now, before a
+			// live Reverted row exists, lets the next pass do it again.
 			entry.Refused = true
-			hist := r.recordPreemptionRefused(ctx, policy, entry, now.Time)
-			if restored {
-				return hist, resizeOutcomeNone
-			}
+			r.writePreemptionHold(ctx, entry)
 			entry.Looks = 1
 			batch.add(entry)
-			return hist, resizeOutcomeConfirmPending
+			return nil, resizeOutcomeConfirmPending
+		}
+		if wrote && restored {
+			entry.Refused = true
+			hist := r.recordPreemptionRefused(ctx, policy, entry, now.Time)
+			return hist, resizeOutcomeNone
 		}
 	}
 	entry.Looks = 1
@@ -459,7 +594,7 @@ func (r *AttunePolicyReconciler) reconcileResizeConfirm(
 			// even when this pass is the UpdateResize that fixes the
 			// envelope. A request below the original does not match.
 			if dropped && containerAtOriginal(fresh, entry) {
-				r.queueRevertHistory(policy, entry, &history, liveHist, &revertAfter)
+				r.queueRevertHistory(policy, entry, &history, &revertAfter)
 			}
 			if dropped {
 				continue
@@ -502,7 +637,7 @@ func (r *AttunePolicyReconciler) reconcileResizeConfirm(
 			r.writePreemptionHold(ctx, entry)
 		}
 		if restored {
-			r.queueRevertHistory(policy, entry, &history, liveHist, &revertAfter)
+			r.queueRevertHistory(policy, entry, &history, &revertAfter)
 			continue
 		}
 		keep = append(keep, entry)
@@ -624,19 +759,21 @@ func (r *AttunePolicyReconciler) queueRevertHistory(
 	policy *attunev1alpha1.AttunePolicy,
 	entry resizeConfirmEntry,
 	history *[]attunev1alpha1.ResizeHistoryEntry,
-	liveHist []attunev1alpha1.ResizeHistoryEntry,
 	revertAfter *[]resizeConfirmEntry,
 ) {
 	if history == nil || revertAfter == nil {
 		return
 	}
-	if !historyHasConfirmRevert(policy.Status.ResizeHistory, entry) {
+	if !historyHasConfirmRevert(policy.Status.ResizeHistory, entry) && !historyHasConfirmRevert(*history, entry) {
 		rows := preemptionRevertedHistory(metav1.NewTime(entry.ResizedAt), entry)
 		*history = append(*history, rows...)
 	}
-	if !historyHasConfirmRevert(liveHist, entry) {
-		*revertAfter = append(*revertAfter, entry)
+	// History rows have no pod name. A sibling with the same from/to still
+	// needs its own refund. Skip a pod that was already counted.
+	if pendingConfirmHas(*revertAfter, entry) || r.revertAlreadyCounted(policy, entry) {
+		return
 	}
+	*revertAfter = append(*revertAfter, entry)
 }
 
 // observePendingRevert counts a refused revert once the live history shows it.
@@ -654,6 +791,9 @@ func (r *AttunePolicyReconciler) observePendingRevert(policy, live *attunev1alph
 			left = append(left, entry)
 			continue
 		}
+		if pendingConfirmHas(mem.countedRevert, entry) {
+			continue
+		}
 		operatormetrics.ResizePreemptionRefusedTotal.WithLabelValues(policy.Namespace, policy.Name).Inc()
 		for _, res := range []string{"cpu", "memory"} {
 			operatormetrics.ResizeTotal.WithLabelValues(entry.Namespace, entry.Workload, res, "reverted").Inc()
@@ -664,9 +804,72 @@ func (r *AttunePolicyReconciler) observePendingRevert(policy, live *attunev1alph
 				entry.Name, entry.Container)
 		}
 		r.refundPreemptionRate(policy, entry)
+		mem.countedRevert = append(mem.countedRevert, entry)
 	}
 	mem.pendingRevert = left
 	r.confirmMemory.Store(policy.Namespace+"/"+policy.Name, mem)
+}
+
+func (r *AttunePolicyReconciler) revertAlreadyCounted(policy *attunev1alpha1.AttunePolicy, entry resizeConfirmEntry) bool {
+	mem, ok := confirmMemoryRecord(r, policy)
+	if !ok {
+		return false
+	}
+	return pendingConfirmHas(mem.countedRevert, entry)
+}
+
+// armConfirmPending remembers the keep list and the pods whose counters
+// wait for a durable history row. notePendingRevert no-ops without this.
+func (r *AttunePolicyReconciler) armConfirmPending(policy *attunev1alpha1.AttunePolicy, entries, countAfter, revertAfter []resizeConfirmEntry) {
+	r.rememberConfirm(policy, entries)
+	r.notePendingConfirm(policy, countAfter)
+	r.notePendingRevert(policy, revertAfter)
+}
+
+func (r *AttunePolicyReconciler) revertRefundArmed(policy *attunev1alpha1.AttunePolicy, entry resizeConfirmEntry) bool {
+	mem, ok := confirmMemoryRecord(r, policy)
+	if !ok {
+		return false
+	}
+	return pendingConfirmHas(mem.pendingRevert, entry) || pendingConfirmHas(mem.countedRevert, entry)
+}
+
+// refundArmedForConfirmDrop reports whether every pod wantState removes is
+// already queued for a one-time refund or has been refunded.
+func (r *AttunePolicyReconciler) refundArmedForConfirmDrop(policy *attunev1alpha1.AttunePolicy, storedState, wantState string) bool {
+	if storedState == wantState {
+		return true
+	}
+	want := decodeConfirmState(wantState)
+	for _, old := range decodeConfirmState(storedState) {
+		if confirmListHasPod(want, old) {
+			continue
+		}
+		if !r.revertRefundArmed(policy, old) {
+			return false
+		}
+	}
+	return true
+}
+
+func decodeConfirmState(state string) []resizeConfirmEntry {
+	if state == "" {
+		return nil
+	}
+	var entries []resizeConfirmEntry
+	if err := json.Unmarshal([]byte(state), &entries); err != nil {
+		return nil
+	}
+	return entries
+}
+
+func confirmListHasPod(entries []resizeConfirmEntry, entry resizeConfirmEntry) bool {
+	for _, got := range entries {
+		if got.Namespace == entry.Namespace && got.Name == entry.Name && got.UID == entry.UID && got.Container == entry.Container {
+			return true
+		}
+	}
+	return false
 }
 
 func confirmTrackingPresent(pod *corev1.Pod, container string, resizedAt time.Time) bool {
@@ -1097,6 +1300,7 @@ func (r *AttunePolicyReconciler) writeResizeConfirmEntries(ctx context.Context, 
 		}
 		state = string(encoded)
 	}
+	prevState := policy.Status.ResizeConfirmState
 	policy.Status.ResizeConfirmState = state
 	if r.Client == nil {
 		return fmt.Errorf("writing resize confirm on %s/%s: no client", policy.Namespace, policy.Name)
@@ -1105,6 +1309,11 @@ func (r *AttunePolicyReconciler) writeResizeConfirmEntries(ctx context.Context, 
 	// live Get shows this JSON. A crash after the annotation and before
 	// status would otherwise drop the Deferred grow.
 	if err := r.writeConfirmStatus(ctx, policy); err != nil {
+		// The API still has prevState. Keep those entries in memory so a
+		// retry can see the pod, and arm the refund for the flush.
+		r.rememberConfirm(policy, decodeConfirmState(prevState))
+		r.notePendingConfirm(policy, countAfter)
+		r.notePendingRevert(policy, revertAfter)
 		return fmt.Errorf("writing resize confirm status on %s/%s: %w", policy.Namespace, policy.Name, err)
 	}
 	reader := r.liveReader()
@@ -1112,19 +1321,16 @@ func (r *AttunePolicyReconciler) writeResizeConfirmEntries(ctx context.Context, 
 	if err := reader.Get(ctx, client.ObjectKeyFromObject(policy), &got); err != nil {
 		// The update was accepted. Keep that record, and count Success
 		// only after a later live Get shows the history row.
-		r.rememberConfirm(policy, entries)
-		r.notePendingConfirm(policy, countAfter)
-		r.notePendingRevert(policy, revertAfter)
+		r.armConfirmPending(policy, entries, countAfter, revertAfter)
 		return fmt.Errorf("reading resize confirm status on %s/%s: %w", policy.Namespace, policy.Name, err)
 	}
 	if !confirmStatusStored(policy, &got) {
+		r.armConfirmPending(policy, entries, countAfter, revertAfter)
 		return fmt.Errorf("resize confirm status was not stored on %s/%s", policy.Namespace, policy.Name)
 	}
 	// Keep memory until a later live read in reconcile shows this status.
 	// The wake-list patch can still fail after this point.
-	r.rememberConfirm(policy, entries)
-	r.notePendingConfirm(policy, countAfter)
-	r.notePendingRevert(policy, revertAfter)
+	r.armConfirmPending(policy, entries, countAfter, revertAfter)
 	r.observePendingConfirm(policy, &got)
 	r.observePendingRevert(policy, &got)
 
@@ -1173,26 +1379,44 @@ func (r *AttunePolicyReconciler) writeResizeConfirmEntries(ctx context.Context, 
 	return last
 }
 
+// writeConfirmStatus merges history and ResizeConfirmState onto the live
+// object. Reconcile has already replaced Workloads, and Pending, Deferred,
+// and Infeasible are still zero. A failed wake-list patch returns before
+// those counts are filled, so this write must leave the stored values.
 func (r *AttunePolicyReconciler) writeConfirmStatus(ctx context.Context, policy *attunev1alpha1.AttunePolicy) error {
+	if r == nil || r.Client == nil || policy == nil {
+		return fmt.Errorf("writing resize confirm status: no client")
+	}
 	state := policy.Status.ResizeConfirmState
 	hist := append([]attunev1alpha1.ResizeHistoryEntry(nil), policy.Status.ResizeHistory...)
+	reader := r.liveReader()
+	if reader == nil {
+		return fmt.Errorf("writing resize confirm status on %s/%s: no client", policy.Namespace, policy.Name)
+	}
 	var last error
 	for range 3 {
-		err := r.writeStatusKeepingSpec(ctx, policy)
-		if err == nil {
-			return nil
-		}
-		last = err
-		if !apierrors.IsConflict(err) {
+		var stored attunev1alpha1.AttunePolicy
+		if err := reader.Get(ctx, client.ObjectKeyFromObject(policy), &stored); err != nil {
 			return err
 		}
-		var fresh attunev1alpha1.AttunePolicy
-		if getErr := r.liveReader().Get(ctx, client.ObjectKeyFromObject(policy), &fresh); getErr != nil {
-			return getErr
+		missing := historyRowsNotPresent(stored.Status.ResizeHistory, hist)
+		if stored.Status.ResizeConfirmState == state && len(missing) == 0 {
+			policy.ResourceVersion = stored.ResourceVersion
+			return nil
 		}
-		policy.ResourceVersion = fresh.ResourceVersion
-		policy.Status.ResizeConfirmState = state
-		policy.Status.ResizeHistory = append([]attunev1alpha1.ResizeHistoryEntry(nil), hist...)
+		stored.Status.ResizeHistory = appendHistory(stored.Status.ResizeHistory, missing, maxHistoryEntries)
+		stored.Status.ResizeConfirmState = state
+		if err := r.writeStatusKeepingSpec(ctx, &stored); err != nil {
+			last = err
+			if apierrors.IsConflict(err) {
+				continue
+			}
+			return err
+		}
+		// The reconcile object is still filling Workloads. Copying the
+		// stored status back would replace that block.
+		policy.ResourceVersion = stored.ResourceVersion
+		return nil
 	}
 	if last == nil {
 		last = fmt.Errorf("resize confirm status was not stored on %s/%s", policy.Namespace, policy.Name)
@@ -1306,6 +1530,9 @@ type confirmMemValue struct {
 	entries       []resizeConfirmEntry
 	pending       []resizeConfirmEntry
 	pendingRevert []resizeConfirmEntry
+	// countedRevert is pods whose refused refund already ran. History rows
+	// do not name the pod, so this is what stops a second refund.
+	countedRevert []resizeConfirmEntry
 }
 
 func confirmMemoryRecord(r *AttunePolicyReconciler, policy *attunev1alpha1.AttunePolicy) (confirmMemValue, bool) {
@@ -1326,15 +1553,18 @@ func (r *AttunePolicyReconciler) rememberConfirm(policy *attunev1alpha1.AttunePo
 	}
 	var pending []resizeConfirmEntry
 	var pendingRevert []resizeConfirmEntry
+	var countedRevert []resizeConfirmEntry
 	if prev, ok := confirmMemoryRecord(r, policy); ok {
 		pending = cloneConfirmEntries(prev.pending)
 		pendingRevert = cloneConfirmEntries(prev.pendingRevert)
+		countedRevert = cloneConfirmEntries(prev.countedRevert)
 	}
 	r.confirmMemory.Store(policy.Namespace+"/"+policy.Name, confirmMemValue{
 		state:         policy.Status.ResizeConfirmState,
 		entries:       cloneConfirmEntries(entries),
 		pending:       pending,
 		pendingRevert: pendingRevert,
+		countedRevert: countedRevert,
 	})
 }
 
@@ -1376,7 +1606,7 @@ func (r *AttunePolicyReconciler) notePendingRevert(policy *attunev1alpha1.Attune
 
 func pendingConfirmHas(pending []resizeConfirmEntry, entry resizeConfirmEntry) bool {
 	for _, got := range pending {
-		if got.Namespace != entry.Namespace || got.Workload != entry.Workload || got.Container != entry.Container {
+		if got.Namespace != entry.Namespace || got.Name != entry.Name || got.UID != entry.UID || got.Container != entry.Container {
 			continue
 		}
 		if confirmInstantsEqual(got.ResizedAt, entry.ResizedAt) {

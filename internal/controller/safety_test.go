@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -612,6 +613,135 @@ func TestRetryTemplateRestoreIfAlreadyReverted_SafeWithoutRevertDoesNotRestore(t
 	require.NoError(t, cl.Get(context.Background(), client.ObjectKeyFromObject(deploy), &got))
 	assert.True(t, got.Spec.Template.Spec.Containers[0].Resources.Requests.Memory().Equal(resource.MustParse("64Mi")),
 		"Safe match without a Reverted row must not restore the original snapshot")
+}
+
+func TestInheritedLimitRevertMatchesAndRestoresTemplateOnce(t *testing.T) {
+	t.Parallel()
+	resizedAt := time.Now().Add(-10 * time.Minute).UTC().Format(time.RFC3339)
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "inherit-limit-pod",
+			Namespace: "default",
+			Labels:    map[string]string{labelTracked: "true", "app": "api-server"},
+			Annotations: map[string]string{
+				annotationResizedAt:                     resizedAt,
+				annotationResizedWorkload:               "api-server",
+				annotationResizedContainers:             "main",
+				annotationOriginalCPUPrefix + "main":    "500m",
+				annotationOriginalMemoryPrefix + "main": "256Mi",
+				annotationPolicy:                        "test-policy",
+			},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{
+				Name:  "main",
+				Image: "nginx",
+				Resources: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("100m"),
+						corev1.ResourceMemory: resource.MustParse("128Mi"),
+					},
+					Limits: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("100m"),
+						corev1.ResourceMemory: resource.MustParse("128Mi"),
+					},
+				},
+			}},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			Conditions: []corev1.PodCondition{{
+				Type:   corev1.PodReady,
+				Status: corev1.ConditionFalse,
+			}},
+			ContainerStatuses: []corev1.ContainerStatus{{Name: "main", RestartCount: 0}},
+		},
+	}
+	deploy := newTestDeployment("api-server", "default", map[string]string{"app": "api-server"})
+	tpl := &deploy.Spec.Template.Spec.Containers[0].Resources
+	tpl.Requests[corev1.ResourceCPU] = resource.MustParse("100m")
+	tpl.Requests[corev1.ResourceMemory] = resource.MustParse("128Mi")
+	tpl.Limits[corev1.ResourceCPU] = resource.MustParse("100m")
+	tpl.Limits[corev1.ResourceMemory] = resource.MustParse("128Mi")
+
+	var failDeployPatch atomic.Bool
+	failDeployPatch.Store(true)
+	scheme := testScheme()
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(deploy, pod).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Patch: func(ctx context.Context, cw client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				if _, ok := obj.(*appsv1.Deployment); ok && failDeployPatch.Load() {
+					return fmt.Errorf("simulated template patch failure")
+				}
+				return cw.Patch(ctx, obj, patch, opts...)
+			},
+		}).Build()
+	clientset := kubefake.NewSimpleClientset(pod.DeepCopy())
+	r := NewAttunePolicyReconciler()
+	r.Client = fakeClient
+	r.Scheme = scheme
+	r.Clientset = clientset
+
+	policy := newTestPolicy("test-policy", "default")
+	policy.Spec.UpdateStrategy.Type = attunev1alpha1.UpdateTypeAuto
+	policy.Spec.UpdateStrategy.AutoRevert = boolPtr(true)
+	policy.Spec.UpdateStrategy.TemplatePersistence = &attunev1alpha1.TemplatePersistence{
+		Enabled: boolPtr(true),
+		When:    attunev1alpha1.TemplatePersistenceAfterSuccessfulResize,
+	}
+	policy.Status.ResizeHistory = []attunev1alpha1.ResizeHistoryEntry{{
+		Workload:  "api-server",
+		Container: "main",
+		Resource:  "cpu",
+		Result:    attunev1alpha1.ResizeResultSuccess,
+	}}
+	workloads := []client.Object{deploy}
+
+	pending := r.checkPendingSafetyObservations(context.Background(), policy, nil, workloads)
+	assert.True(t, pending, "failed template restore keeps the observation")
+	assert.Equal(t, 1, preemptionResizeUpdates(clientset))
+	var sawRaised bool
+	for _, a := range clientset.Actions() {
+		if a.GetVerb() != "update" || a.GetSubresource() != "resize" {
+			continue
+		}
+		updated := a.(k8stesting.UpdateAction).GetObject().(*corev1.Pod)
+		got := updated.Spec.Containers[0].Resources
+		assert.True(t, got.Requests.Cpu().Equal(resource.MustParse("500m")), got.Requests.Cpu().String())
+		assert.True(t, got.Requests.Memory().Equal(resource.MustParse("256Mi")), got.Requests.Memory().String())
+		assert.True(t, got.Limits.Cpu().Equal(resource.MustParse("500m")), got.Limits.Cpu().String())
+		assert.True(t, got.Limits.Memory().Equal(resource.MustParse("256Mi")), got.Limits.Memory().String())
+		sawRaised = true
+	}
+	assert.True(t, sawRaised, "the revert must raise the inherited limit to the restored request")
+	assert.Equal(t, attunev1alpha1.ResizeResultReverted, policy.Status.ResizeHistory[0].Result)
+
+	var listed corev1.Pod
+	require.NoError(t, fakeClient.Get(context.Background(), client.ObjectKeyFromObject(pod), &listed))
+	live, err := clientset.CoreV1().Pods(pod.Namespace).Get(context.Background(), pod.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	listed.Spec.Containers[0].Resources = live.Spec.Containers[0].Resources
+	require.NoError(t, fakeClient.Update(context.Background(), &listed))
+	records, err := buildResizeRecords(&listed, time.Minute)
+	require.NoError(t, err)
+	require.Len(t, records, 1)
+	assert.True(t, r.liveContainerMatchesOriginal(&listed, records[0]), "raised inherited limit must match appliedRevertTarget")
+	assert.True(t, resourcesEqual(listed.Spec.Containers[0].Resources, appliedRevertTarget(&listed, records[0], r.AllowInPlaceMemoryLimitDecrease)))
+
+	failDeployPatch.Store(false)
+	_ = r.checkPendingSafetyObservations(context.Background(), policy, nil, workloads)
+	assert.Equal(t, 1, preemptionResizeUpdates(clientset), "a matched inherited-limit revert must not run again")
+
+	var gotDeploy appsv1.Deployment
+	require.NoError(t, fakeClient.Get(context.Background(), client.ObjectKeyFromObject(deploy), &gotDeploy))
+	gotRes := gotDeploy.Spec.Template.Spec.Containers[0].Resources
+	assert.True(t, gotRes.Requests.Cpu().Equal(resource.MustParse("500m")), gotRes.Requests.Cpu().String())
+	assert.True(t, gotRes.Requests.Memory().Equal(resource.MustParse("256Mi")), gotRes.Requests.Memory().String())
+	_, hasCPULimit := gotRes.Limits[corev1.ResourceCPU]
+	_, hasMemLimit := gotRes.Limits[corev1.ResourceMemory]
+	assert.False(t, hasCPULimit, "template restore writes the original requests-only snapshot")
+	assert.False(t, hasMemLimit)
 }
 
 func TestCheckPending_KeepTrackingRetriesTemplateRestore(t *testing.T) {
