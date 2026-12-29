@@ -70,7 +70,8 @@ VPA 1.6 has InPlaceOrRecreate GA. VPA 1.7 has in-place-only and CPU startup boos
 
 - Do not switch the recommender to pod-scope / shared-sidecar-pool recommendations. Per-container recs stay. Sidecar-pool recs are a later PR.
 - Do not invent Attune scale-to-zero. Only react to HPA.
-- Do not implement Kubernetes alpha product paths: scheduler resize preemption (KEP-5836), memory-backed volume resize (KEP-6030), exclusive CPU + in-place. Design hooks only.
+- Scheduler resize preemption (KEP-5836) refusal is implemented from 1.38. Attune reverts a Deferred grow unless `updateStrategy.allowResizePreemption` is true.
+- Memory-backed volume resize (KEP-6030) and exclusive CPU + in-place stay design hooks.
 - Do not make metrics.k8s.io a metrics source in this work.
 - Do not exec onto nodes, scrape kubelet `/metrics`, or call `/proxy/configz` (often disabled, extra privilege).
 - Do not remove 1.32 from CI.
@@ -80,13 +81,13 @@ VPA 1.6 has InPlaceOrRecreate GA. VPA 1.7 has in-place-only and CPU startup boos
 
 1. **One `cluster.Capabilities` type, probe-first.** New gates do not become scattered `minor >= N` checks. GitVersion is reserved for behavior the API cannot answer (1.33 memory decrease rejection) and as a fallback when `declaredFeatures` is empty or after a feature GAs and kubelets stop listing it. In-place pod-level resize is **not** "GitVersion >= 1.36 means on" and **not** "name absent means off." See the probe table.
 2. **Envelope strategy is "raise-to-cover," not document-and-skip, and not pod-scope recs.** When `InPlacePodLevelResources` is on, container `/resize` and envelope raise happen in the **same** `UpdateResize` call. When the field exists but in-place is off, skip any container increase that would exceed a present envelope. Never invent an envelope on a pod that does not have `spec.resources`.
-3. **Do not shrink the envelope in v1.** Raise only. A shrink below the post-resize container sum is illegal; a shrink that is still legal can race the kubelet and the scheduler. Leftover headroom is acceptable until a later PR. After a raise, `limits[r] >= requests[r]` whenever both are set (every QoS class), and no single container limit may exceed the envelope limit.
+3. **The container write still raises in that same UpdateResize.** Shrink of Attune-added slack has landed. Slack is returned on a later UpdateResize down to max(pre-raise baseline, container sum), never under one container limit. After a raise, `limits[r] >= requests[r]` whenever both are set (every QoS class), and no single container limit may exceed the envelope limit.
 4. **CREATE webhook must not look at owner `replicas`.** A scale-up from zero creates a pod while the owner may still read as 0. Skipping CREATE on `replicas==0` would miss the first scale-up pod. Controller apply skips idle workloads; webhook sizes every CREATE that matches a policy.
 5. **Keep HPA `status.conditions` in the informer cache.** `transform.StripHPAFields` currently nils `Status.Conditions`. That must change before ScaledToZero can work.
 6. **cgroup doctor is WARN-first, never a false FAIL.** No Node field reports runtime cgroup version. NFD `kernel.config.CGROUP_V2` is compile-time, not runtime. Inconclusive is `WARN` + "could not determine." Most clusters will always WARN.
 7. **Nightly required set is 1.32–1.37 on k3s.** k3s `v1.37.0+k3s1` (2026-09-14) and `v1.37.3+k3s1` (2026-12-02) are stable releases (`isPrerelease: false`). The 1.37 cell is `experimental: false` on `v1.37.3-k3s1`. 1.38 is an extra experimental cell on `v1.38.0-rc3-k3s1` (`v1.38.0-rc3+k3s1` is a prerelease, checked 2026-12-28). `continue-on-error` stays `matrix.experimental && github.event_name == 'schedule'` so that scheduled cell does not fail Nightly Results, while a targeted dispatch of v1.38 still fails the run. Do not broaden that expression. PR CI is `rancher/k3s:v1.37.3-k3s1`. `max-parallel` is 7, one slot per required cell plus the experimental cell.
 8. **Rename Attune's no-op Event from `ResizeDeferred` to `ResizeUnchanged` in its own PR**, not inside the envelope PR. Kubelet 1.36 emits `ResizeDeferred` for node-out-of-room. Those must not share a reason.
-9. **Do not implement alpha preemption or emptyDir memory resize in product code.** `Capabilities` grows boolean hooks that stay false until the feature is Beta and we have E2E.
+9. **`SchedulerResizePreemption` is true at GitVersion >= 1.38.** EmptyDir memory resize (`MemoryBackedVolumeResize`) and exclusive CPU (`ExclusiveCPUInPlace`) stay false.
 10. **RequestsOnly must not silently lift a Burstable envelope limit.** If raising requests would require raising envelope limits and the pod is not Guaranteed, skip the increase (`envelope_constraint`). Always raise limits when the alternative is flipping Guaranteed to Burstable.
 11. **Idle is per-workload, not a policy condition.** A policy can match many Deployments. Surface idle on `status.idleWorkloads` plus `attune_workload_idle`. Do not set a policy-level `ScaledToZero` condition unless every scaleable target is idle (aggregated after all workers).
 12. **`Discover` errors only when `ServerVersion` is unusable.** OpenAPI and node-list failures log and use version fallbacks. `SafeDefaults()` is only for ServerVersion failure, so a flaky OpenAPI download cannot re-enable the 1.33 memory clamp on a healthy 1.34+ cluster.
@@ -137,12 +138,12 @@ Upstream support (for context; Attune still tests 1.32+):
 **1.37:**
 
 - HPA scale-to-zero: Beta, default on (`HPAScaleToZero`). `minReplicas: 0` only with object/external metrics. Condition `ScaledToZero`. CPU/memory metrics cannot scale to zero.
-- Scheduler preemption for in-place resize: Alpha (`InPlacePodVerticalScalingSchedulerPreemption`, KEP-5836). Hook only.
+- Scheduler preemption for in-place resize: Alpha (`InPlacePodVerticalScalingSchedulerPreemption`, KEP-5836) and off on 1.37. The Beta default is on the 1.38 line.
 - Memory-backed volume resize: Alpha (KEP-6030), targeting 1.38 Beta. Hook only.
 - `failCgroupV1` defaults true since 1.35; 1.37 kubelet still accepts an override but will not start on cgroup v1 otherwise.
 - Watch-cache 429s: honor `Retry-After` (observability note; not a feature PR in this series).
 
-**1.38 (watch):** memory-backed volume resize → Beta; safer CRI memory-decrease check; exclusive CPU + in-place; Workload/PodGroup GA.
+**1.38 (watch):** scheduler resize preemption is Beta and default on. Discover sets `SchedulerResizePreemption`, and Attune reverts a Deferred grow unless `updateStrategy.allowResizePreemption` is true. Memory-backed volume resize → Beta; safer CRI memory-decrease check; exclusive CPU + in-place; Workload/PodGroup GA.
 
 ## Proposed Design
 
@@ -197,8 +198,9 @@ type Capabilities struct {
     // Version-locked (not discoverable).
     AllowInPlaceMemoryLimitDecrease bool // GitVersion >= 1.34
 
-    // Hooks. Stay false in product code until the feature is Beta + E2E.
+    // True at GitVersion >= 1.38. Not a declared feature.
     SchedulerResizePreemption bool
+    // Hooks. Discover leaves these false.
     MemoryBackedVolumeResize  bool
     ExclusiveCPUInPlace       bool
 }
@@ -244,7 +246,7 @@ func ParseGitVersion(gitVersion string) (major, minor uint, ok bool)
 
 After the feature GAs, kubelets drop this name and keep listing other features (`MaxVersion`). That non-empty omission is case 2, not case 3. Empty-or-omitted plus GitVersion past that GA minor is **true** only with the skew and Windows guards above. Do not freeze "name absent ⇒ false" forever, and do not treat every 1.38 omission as on.
 
-Kubernetes 1.38 also turns scheduler preemption for a Deferred in-place grow on by default. `Discover` sets `SchedulerResizePreemption` from GitVersion >= 1.38. There is no declared-feature probe for that gate. Attune reverts those grows unless `updateStrategy.allowResizePreemption` is true. Pods with `preemptionPolicy: Never`, and nodes with a non-empty `spec.podPreemptionPolicy.disableResizePreemption`, are left in place. The 2 second confirm still races the scheduler.
+Kubernetes 1.38 also turns scheduler preemption for a Deferred in-place grow on by default. `Discover` sets `SchedulerResizePreemption` from GitVersion >= 1.38. There is no declared-feature probe for that gate. Attune reverts those grows unless `updateStrategy.allowResizePreemption` is true. The restored envelope is the pre-raise value saved on the confirm entry. If that value is missing, `spec.resources` stays as it is and the container still returns to its original request. Pods with `preemptionPolicy: Never`, and nodes with a non-empty `spec.podPreemptionPolicy.disableResizePreemption`, are left in place. The 2 second confirm still races the scheduler.
 
 Required unit tests: name present ⇒ true; non-empty list without the name ⇒ false; empty list + `v1.36.4` ⇒ true; empty list + `v1.35.8` ⇒ false; list error + `v1.36.4` ⇒ true.
 
@@ -917,7 +919,7 @@ No Helm value is required. If we need an emergency off switch later, add a manag
 | Future experimental minor flakes | Medium | `continue-on-error` only when `matrix.experimental` is true on a schedule. Do not broaden |
 | Event rename `ResizeDeferred` → `ResizeUnchanged` | Medium | Own PR; changelog; keep docs table for both names one release |
 | Atomic `UpdateResize` rejected on some 1.36 builds | Medium | E2E; fallback to skip (same as in-place-off path) and emit `ResizeSkipped` |
-| Alpha preemption accidentally shipped | Low | Hooks stay false; no product code in this series |
+| Alpha preemption accidentally shipped | Low | 1.37 stays off. On 1.38 Discover sets the bit and a Deferred grow is reverted unless `allowResizePreemption` is true. EmptyDir and exclusive CPU stay false |
 | 1.38 release candidate flakes | Low | Experimental cell only. Required set and PR CI stay on stable k3s |
 
 Safety revert uses the same in-place memory-limit flag as live resize. On 1.33 the clamp stays. On 1.34 and newer a revert can restore a lower original limit. On that same `UpdateResize`, when `attune.io/original-pod-resources` is present and the snapshotted pod-level requests and limits still fit the reverted containers, `RevertPod` restores that envelope. A missing, unparsable, or too-small snapshot leaves the live envelope in place. The envelope is not replaced with the sum of container requests.
@@ -928,7 +930,7 @@ Safety revert uses the same in-place memory-limit flag as live resize. On 1.33 t
 
 1. **PR CI tracks newest stable k3s.** It is `v1.37.3-k3s1` with the 1.37 promotion. Move it again when 1.38 has a stable k3s image and nightly is green.
 2. **Should `ENVTEST_K8S_VERSION` track PR E2E (1.37) or stay on 1.35 until controller-runtime's envtest bits are confirmed?** Optional leftover; `1.35.0` is current. Check `setup-envtest use 1.37.0` when convenient.
-3. **Envelope shrink when the recommendation is lower?** Safety revert already restores the pre-raise `attune.io/original-pod-resources` snapshot when the reverted containers fit. Shrinking the envelope because the recommendation itself is lower than that snapshot is still later work.
+3. **Envelope shrink when the recommendation is lower.** Attune-added slack returns on a later UpdateResize, down to max(pre-raise baseline, container sum), never under one container limit. Safety revert still restores the pre-raise `attune.io/original-pod-resources` snapshot when the reverted containers fit. A missing or too-small snapshot leaves the live envelope.
 4. **Do we dual-emit `ResizeDeferred` and `ResizeUnchanged` for one release?** Default no. One reason, changelog, move on.
 5. **Kind nightly beside k3s?** No. `rancher/k3s:v1.37.3-k3s1` is on Docker Hub. Kind stays the local `KIND_NODE_IMAGE` (`kindest/node:v1.37.0`).
 
@@ -941,8 +943,8 @@ Safety revert uses the same in-place memory-limit flag as live resize. On 1.33 t
 - KEP-5419 In-place pod-level resources vertical scaling (Beta 1.36, default on)
 - KEP-5328 Node declared features (`Node.Status.DeclaredFeatures`)
 - KEP-2021 HPA scale to/from zero (Beta 1.37, default on)
-- KEP-5836 Scheduler preemption for in-place resize (Alpha 1.37)
-- KEP-6030 Memory-backed volume resize (Alpha 1.37, Beta target 1.38)
+- KEP-5836 Scheduler preemption for in-place resize (Beta, default on in 1.38; the Deferred-grow revert has landed)
+- KEP-6030 Memory-backed volume resize (Alpha 1.37, Beta target 1.38). Still a hook.
 - Kubernetes task: [Resize CPU and Memory Resources assigned to Pods](https://kubernetes.io/docs/tasks/configure-pod-container/resize-pod-resources/)
 - Kubernetes blog 2026-04-30: In-place pod-level resources Beta
 - Kubernetes blog 2026-09-02: HPA scale-to-zero Beta
@@ -960,20 +962,17 @@ Safety revert uses the same in-place memory-limit flag as live resize. On 1.33 t
 ## Future hooks (not this series)
 
 ```go
-// Filled in when the feature is Beta and nightly has an image.
-// Discover leaves these false.
+// SchedulerResizePreemption (KEP-5836) is not left false. Discover
+// sets it when GitVersion >= 1.38. Attune reverts a Deferred grow
+// unless updateStrategy.allowResizePreemption is true.
 
-// SchedulerResizePreemption (KEP-5836): when a Deferred scale-up could
-// evict lower-priority pods on the same node. Respect
-// spec.podPreemptionPolicy.disableResizePreemption and condition
-// PodResizePreemptionDisabled. Product code waits for Beta.
+// MemoryBackedVolumeResize (KEP-6030): Discover leaves this false.
+// /resize may change emptyDir medium:Memory sizeLimit. Attune must
+// not write sizeLimit until a dedicated design (OOM risk).
 
-// MemoryBackedVolumeResize (KEP-6030): /resize may change emptyDir
-// medium:Memory sizeLimit. Attune must not write sizeLimit until Beta
-// and a dedicated design (OOM risk).
-
-// ExclusiveCPUInPlace: static CPU policy + in-place. Do not resize
-// exclusive-CPU pods until the kubelet contract is Beta.
+// ExclusiveCPUInPlace: Discover leaves this false. Static CPU policy
+// + in-place. Do not resize exclusive-CPU pods until the kubelet
+// contract is Beta.
 ```
 
 ---
@@ -1028,7 +1027,7 @@ Attune PR #751 (`ci/expand-k8s-e2e-matrix`) added required 1.32–1.36 and an ex
 - Add 1.38 when an image exists.
 - Pod-scope sidecar-pool recommendations (separate design).
 - Envelope shrink + safety snapshot.
-- Product implementation of KEP-5836 / KEP-6030 when Beta.
+- KEP-5836 is Beta and default on in 1.38, and the Deferred-grow revert has landed. KEP-6030 is still a hook.
 - Honor watch-cache `Retry-After` (1.37) as a small standalone fix if we see 429s.
 
 ### Suggested merge order

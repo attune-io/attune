@@ -240,6 +240,45 @@ func TestResizeConfirmSnapshotCannotRaiseEnvelope(t *testing.T) {
 	}
 }
 
+func TestResizeConfirmNilPreRaiseKeepsEnvelope(t *testing.T) {
+	t.Parallel()
+	pod := reviewGrowPod(t, "800m", "800m")
+	reviewDeferred(pod)
+	policy := reviewPolicy("confirm-nil-preraise")
+	entry := reviewEntry(t, pod, "400m", "800m")
+	entry.PreRaise = nil
+	require.NoError(t, writeEntriesForTest(policy, []resizeConfirmEntry{entry}))
+	r, cs := reviewConfirmReconciler(t, policy, pod)
+	_, confirmed := r.reconcileResizeConfirm(context.Background(), policy, []client.Object{preemptionDeploy()})
+	assert.False(t, confirmed)
+	live, err := cs.CoreV1().Pods(pod.Namespace).Get(context.Background(), pod.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.True(t, live.Spec.Containers[0].Resources.Requests.Cpu().Equal(preemptionQty(t, "400m")))
+	require.NotNil(t, live.Spec.Resources)
+	assert.True(t, live.Spec.Resources.Requests.Cpu().Equal(preemptionQty(t, "800m")), "got %s", live.Spec.Resources.Requests.Cpu().String())
+}
+
+func TestResizeConfirmSnapshotCoveringRequestRestoresPreRaise(t *testing.T) {
+	t.Parallel()
+	pod := reviewGrowPod(t, "500m", "500m")
+	reviewDeferred(pod)
+	pod.Annotations = map[string]string{
+		resize.AnnotationOriginalPodResources:  "true",
+		resize.AnnotationOriginalPodCPURequest: "500m",
+	}
+	policy := reviewPolicy("confirm-snap-cover")
+	entry := reviewEntry(t, pod, "400m", "800m")
+	entry.PreRaise.Requests[corev1.ResourceCPU] = preemptionQty(t, "800m")
+	require.NoError(t, writeEntriesForTest(policy, []resizeConfirmEntry{entry}))
+	r, cs := reviewConfirmReconciler(t, policy, pod)
+	_, confirmed := r.reconcileResizeConfirm(context.Background(), policy, []client.Object{preemptionDeploy()})
+	assert.False(t, confirmed)
+	live, err := cs.CoreV1().Pods(pod.Namespace).Get(context.Background(), pod.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.NotNil(t, live.Spec.Resources)
+	assert.True(t, live.Spec.Resources.Requests.Cpu().Equal(preemptionQty(t, "800m")), "got %s", live.Spec.Resources.Requests.Cpu().String())
+}
+
 func TestResizeConfirmEnvelopeOnlyRestore(t *testing.T) {
 	t.Parallel()
 	for _, deferred := range []bool{true, false} {
@@ -610,6 +649,43 @@ func TestResizeConfirmAnnotationFailureKeepsSuccessHistory(t *testing.T) {
 	cpuNow, memNow = confirmSuccessMetrics(pod.Namespace, entry.Workload)
 	assert.Equal(t, cpuBefore+1, cpuNow)
 	assert.Equal(t, memBefore+1, memNow)
+}
+
+type countPolicyGets struct {
+	client.Reader
+	n int
+}
+
+func (c *countPolicyGets) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*attunev1alpha1.AttunePolicy); ok {
+		c.n++
+	}
+	return c.Reader.Get(ctx, key, obj, opts...)
+}
+
+func TestReconcileResizeConfirmReadsPolicyOnce(t *testing.T) {
+	t.Parallel()
+	for _, memory := range []bool{false, true} {
+		t.Run(fmt.Sprintf("memory=%t", memory), func(t *testing.T) {
+			t.Parallel()
+			pod := reviewGrowPod(t, "800m", "800m")
+			reviewDeferred(pod)
+			policy := reviewPolicy("confirm-one-get")
+			entry := reviewEntry(t, pod, "400m", "800m")
+			require.NoError(t, writeEntriesForTest(policy, []resizeConfirmEntry{entry}))
+			r, _ := reviewConfirmReconciler(t, policy, pod)
+			if memory {
+				r.rememberConfirm(policy, []resizeConfirmEntry{entry})
+			}
+			counter := &countPolicyGets{Reader: r.Client}
+			r.APIReader = counter
+			r.Clientset = nil
+			hist, confirmed := r.reconcileResizeConfirm(context.Background(), policy, []client.Object{preemptionDeploy()})
+			assert.False(t, confirmed)
+			assert.Empty(t, hist)
+			assert.Equal(t, 1, counter.n)
+		})
+	}
 }
 
 func TestConfirmMemoryStaysWhenLiveReadFails(t *testing.T) {
