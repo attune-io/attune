@@ -246,7 +246,7 @@ func ParseGitVersion(gitVersion string) (major, minor uint, ok bool)
 
 After the feature GAs, kubelets drop this name and keep listing other features (`MaxVersion`). That non-empty omission is case 2, not case 3. Empty-or-omitted plus GitVersion past that GA minor is **true** only with the skew and Windows guards above. Do not freeze "name absent ⇒ false" forever, and do not treat every 1.38 omission as on.
 
-Kubernetes 1.38 also turns scheduler preemption for a Deferred in-place grow on by default. `Discover` sets `SchedulerResizePreemption` from GitVersion >= 1.38. There is no declared-feature probe for that gate. Attune reverts those grows unless `updateStrategy.allowResizePreemption` is true. Pods with `preemptionPolicy: Never`, and nodes with a non-empty `spec.podPreemptionPolicy.disableResizePreemption`, are left in place. The 2 second confirm still races the scheduler.
+Kubernetes 1.38 also turns scheduler preemption for a Deferred in-place grow on by default. `Discover` sets `SchedulerResizePreemption` from GitVersion >= 1.38. There is no declared-feature probe for that gate. Attune reverts those grows unless `updateStrategy.allowResizePreemption` is true. The restored envelope is the pre-raise value saved on the confirm entry. If that value is missing, `spec.resources` stays as it is and the container still returns to its original request. Pods with `preemptionPolicy: Never`, and nodes with a non-empty `spec.podPreemptionPolicy.disableResizePreemption`, are left in place. The 2 second confirm still races the scheduler.
 
 Required unit tests: name present ⇒ true; non-empty list without the name ⇒ false; empty list + `v1.36.4` ⇒ true; empty list + `v1.35.8` ⇒ false; list error + `v1.36.4` ⇒ true.
 
@@ -930,7 +930,7 @@ Safety revert uses the same in-place memory-limit flag as live resize. On 1.33 t
 
 1. **PR CI tracks newest stable k3s.** It is `v1.37.3-k3s1` with the 1.37 promotion. Move it again when 1.38 has a stable k3s image and nightly is green.
 2. **Should `ENVTEST_K8S_VERSION` track PR E2E (1.37) or stay on 1.35 until controller-runtime's envtest bits are confirmed?** Optional leftover; `1.35.0` is current. Check `setup-envtest use 1.37.0` when convenient.
-3. **Envelope shrink when the recommendation is lower?** Safety revert already restores the pre-raise `attune.io/original-pod-resources` snapshot when the reverted containers fit. Shrinking the envelope because the recommendation itself is lower than that snapshot is still later work.
+3. **Envelope shrink when the recommendation is lower.** Attune-added slack returns on a later UpdateResize, down to max(pre-raise baseline, container sum), never under one container limit. Safety revert still restores the pre-raise `attune.io/original-pod-resources` snapshot when the reverted containers fit. A missing or too-small snapshot leaves the live envelope.
 4. **Do we dual-emit `ResizeDeferred` and `ResizeUnchanged` for one release?** Default no. One reason, changelog, move on.
 5. **Kind nightly beside k3s?** No. `rancher/k3s:v1.37.3-k3s1` is on Docker Hub. Kind stays the local `KIND_NODE_IMAGE` (`kindest/node:v1.37.0`).
 
