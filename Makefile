@@ -29,6 +29,11 @@ GOBIN=$(shell go env GOPATH)/bin
 else
 GOBIN=$(shell go env GOBIN)
 endif
+# go env prints C:\... on Windows. A recipe treats \ as an escape, so
+# mv looks for C:Users... Forward slashes work for bash and the tools.
+GOBIN := $(subst \,/,$(GOBIN))
+# go install writes tool.exe on Windows and tool on Linux.
+GOEXE := $(shell go env GOEXE)
 
 SHELL = /usr/bin/env bash -Eeuo pipefail
 .SHELLFLAGS = -c
@@ -55,12 +60,12 @@ verify-boilerplate: ## Check license headers on all Go files
 	  -exec sh -c 'head -5 "$$1" | grep -q "^Copyright" || echo "$$1"' _ {} \;); \
 	if [ -n "$$missing" ]; then echo "Missing license header:" && echo "$$missing" && exit 1; fi
 
-GOVULNCHECK = $(LOCALBIN)/govulncheck-$(GOVULNCHECK_VERSION)
+GOVULNCHECK = $(LOCALBIN)/govulncheck-$(GOVULNCHECK_VERSION)$(GOEXE)
 .PHONY: govulncheck
 govulncheck: ## Run govulncheck for known vulnerabilities
 	@test -s $(GOVULNCHECK) || { \
 		go install golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) && \
-		mv $(LOCALBIN)/govulncheck $(GOVULNCHECK); \
+		mv $(LOCALBIN)/govulncheck$(GOEXE) $(GOVULNCHECK); \
 	}
 	$(GOVULNCHECK) ./...
 
@@ -539,68 +544,68 @@ sync-olm-rbac: ## Copy config/rbac/role.yaml into the OLM CSV template
 # bump in the Makefile automatically triggers a fresh install.
 LOCALBIN ?= $(GOBIN)
 
-CONTROLLER_GEN = $(LOCALBIN)/controller-gen-$(CONTROLLER_TOOLS_VERSION)
+CONTROLLER_GEN = $(LOCALBIN)/controller-gen-$(CONTROLLER_TOOLS_VERSION)$(GOEXE)
 .PHONY: controller-gen
 controller-gen: ## Install controller-gen
 	@test -s $(CONTROLLER_GEN) || { \
 		go install sigs.k8s.io/controller-tools/cmd/controller-gen@$(CONTROLLER_TOOLS_VERSION) && \
-		mv $(LOCALBIN)/controller-gen $(CONTROLLER_GEN); \
+		mv $(LOCALBIN)/controller-gen$(GOEXE) $(CONTROLLER_GEN); \
 	}
 
-GOTESTSUM = $(LOCALBIN)/gotestsum-$(GOTESTSUM_VERSION)
+GOTESTSUM = $(LOCALBIN)/gotestsum-$(GOTESTSUM_VERSION)$(GOEXE)
 .PHONY: gotestsum
 gotestsum: ## Install gotestsum
 	@test -s $(GOTESTSUM) || { \
 		go install gotest.tools/gotestsum@$(GOTESTSUM_VERSION) && \
-		mv $(LOCALBIN)/gotestsum $(GOTESTSUM); \
+		mv $(LOCALBIN)/gotestsum$(GOEXE) $(GOTESTSUM); \
 	}
 
-SETUP_ENVTEST = $(LOCALBIN)/setup-envtest-$(SETUP_ENVTEST_VERSION)
+SETUP_ENVTEST = $(LOCALBIN)/setup-envtest-$(SETUP_ENVTEST_VERSION)$(GOEXE)
 .PHONY: setup-envtest
 setup-envtest: ## Install setup-envtest
 	@test -s $(SETUP_ENVTEST) || { \
 		go install sigs.k8s.io/controller-runtime/tools/setup-envtest@$(SETUP_ENVTEST_VERSION) && \
-		mv $(LOCALBIN)/setup-envtest $(SETUP_ENVTEST); \
+		mv $(LOCALBIN)/setup-envtest$(GOEXE) $(SETUP_ENVTEST); \
 	}
 
-GOLANGCI_LINT = $(LOCALBIN)/golangci-lint-$(GOLANGCI_LINT_VERSION)
+GOLANGCI_LINT = $(LOCALBIN)/golangci-lint-$(GOLANGCI_LINT_VERSION)$(GOEXE)
 .PHONY: golangci-lint
 golangci-lint: ## Install golangci-lint
 	@test -s $(GOLANGCI_LINT) || { \
 		go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION) && \
-		mv $(LOCALBIN)/golangci-lint $(GOLANGCI_LINT); \
+		mv $(LOCALBIN)/golangci-lint$(GOEXE) $(GOLANGCI_LINT); \
 	}
 
-KO = $(LOCALBIN)/ko-$(KO_VERSION)
+KO = $(LOCALBIN)/ko-$(KO_VERSION)$(GOEXE)
 .PHONY: ko
 ko: ## Install ko (Docker-daemon-free image builder for Go)
 	@test -s $(KO) || { \
 		go install github.com/google/ko@$(KO_VERSION) && \
-		mv $(LOCALBIN)/ko $(KO); \
+		mv $(LOCALBIN)/ko$(GOEXE) $(KO); \
 	}
 
-KUSTOMIZE = $(LOCALBIN)/kustomize-$(KUSTOMIZE_VERSION)
+KUSTOMIZE = $(LOCALBIN)/kustomize-$(KUSTOMIZE_VERSION)$(GOEXE)
 .PHONY: kustomize
 kustomize: ## Install kustomize
 	@test -s $(KUSTOMIZE) || { \
 		go install sigs.k8s.io/kustomize/kustomize/v5@$(KUSTOMIZE_VERSION) && \
-		mv $(LOCALBIN)/kustomize $(KUSTOMIZE); \
+		mv $(LOCALBIN)/kustomize$(GOEXE) $(KUSTOMIZE); \
 	}
 
-CHAINSAW = $(LOCALBIN)/chainsaw-$(CHAINSAW_VERSION)
+CHAINSAW = $(LOCALBIN)/chainsaw-$(CHAINSAW_VERSION)$(GOEXE)
 .PHONY: chainsaw
 chainsaw: ## Install chainsaw
 	@test -s $(CHAINSAW) || { \
 		go install github.com/kyverno/chainsaw@$(CHAINSAW_VERSION) && \
-		mv $(LOCALBIN)/chainsaw $(CHAINSAW); \
+		mv $(LOCALBIN)/chainsaw$(GOEXE) $(CHAINSAW); \
 	}
 
-HELM_DOCS = $(LOCALBIN)/helm-docs-$(HELM_DOCS_VERSION)
+HELM_DOCS = $(LOCALBIN)/helm-docs-$(HELM_DOCS_VERSION)$(GOEXE)
 .PHONY: helm-docs
 helm-docs: ## Install helm-docs
 	@test -s $(HELM_DOCS) || { \
 		go install github.com/norwoodj/helm-docs/cmd/helm-docs@$(HELM_DOCS_VERSION) && \
-		mv $(LOCALBIN)/helm-docs $(HELM_DOCS); \
+		mv $(LOCALBIN)/helm-docs$(GOEXE) $(HELM_DOCS); \
 	}
 
 .PHONY: helm-lint
