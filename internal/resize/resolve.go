@@ -82,6 +82,28 @@ func ResolveAppliedTarget(in ResolveInput) (corev1.ResourceRequirements, Resolve
 	return target, meta
 }
 
+// AppliedRevertTarget is the container resource set a revert writes.
+// RevertPod and the already-reverted check share it. MergeResources keeps
+// a limit raised up to a requests-only restore, so the returned set still
+// matches after that revert has landed.
+func AppliedRevertTarget(pod *corev1.Pod, container string, original corev1.ResourceRequirements, allowInPlace bool) (corev1.ResourceRequirements, ResolveMeta) {
+	applied, meta := ResolveAppliedTarget(ResolveInput{
+		Target:                     original,
+		Pod:                        pod,
+		Container:                  container,
+		AllowInPlaceMemoryDecrease: allowInPlace,
+	})
+	if pod == nil {
+		return applied, meta
+	}
+	if idx, _ := findContainer(pod, container); idx < 0 {
+		return applied, meta
+	}
+	live := containerResources(pod, container)
+	applied = RaiseInheritedLimitToRequest(live, original, applied)
+	return MergeResources(live, applied), meta
+}
+
 func memoryRequestRaised(before, after *corev1.ResourceRequirements) bool {
 	if before == nil || after == nil {
 		return false

@@ -289,6 +289,39 @@ func resizeCycleErr(ctx context.Context) error {
 	return st.confirmErr
 }
 
+func resizeCycleSubmitted(ctx context.Context) bool {
+	st := resizeCycleFrom(ctx)
+	if st == nil {
+		return false
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return len(st.submitted) > 0
+}
+
+// finishConfirmStoreFailure returns the confirm-store error. A resize that
+// already landed is written first, including in-memory history, so a retry
+// does not treat it as never recorded.
+func (r *AttunePolicyReconciler) finishConfirmStoreFailure(
+	ctx context.Context,
+	policy *attunev1alpha1.AttunePolicy,
+	key types.NamespacedName,
+	history []attunev1alpha1.ResizeHistoryEntry,
+	cooldownActive bool,
+	cycleStart time.Time,
+) error {
+	err := resizeCycleErr(ctx)
+	if err == nil {
+		return nil
+	}
+	if r != nil && policy != nil && (len(history) > 0 || resizeCycleSubmitted(ctx)) {
+		if statusErr := r.updateStatusWithRetry(ctx, policy, key, history, cooldownActive, cycleStart); statusErr != nil {
+			return fmt.Errorf("updating status: %w", statusErr)
+		}
+	}
+	return fmt.Errorf("storing resize confirm: %w", err)
+}
+
 // observeSubmittedResize runs the one Get after UpdateResize. Success is
 // not recorded here. A Deferred increase is reverted before tracking is written.
 func (r *AttunePolicyReconciler) observeSubmittedResize(
@@ -317,15 +350,20 @@ func (r *AttunePolicyReconciler) observeSubmittedResize(
 		if revErr != nil {
 			logger.Error(revErr, "Failed to revert deferred grow", "pod", pod.Name, "container", entry.Container)
 		}
-		if wrote {
+		if wrote && !restored {
+			// The follow-up Get still shows the grow, or the pre-raise
+			// envelope is missing. Counting or refunding now, before a
+			// live Reverted row exists, lets the next pass do it again.
 			entry.Refused = true
-			hist := r.recordPreemptionRefused(ctx, policy, entry, now.Time)
-			if restored {
-				return hist, resizeOutcomeNone
-			}
+			r.writePreemptionHold(ctx, entry)
 			entry.Looks = 1
 			batch.add(entry)
-			return hist, resizeOutcomeConfirmPending
+			return nil, resizeOutcomeConfirmPending
+		}
+		if wrote && restored {
+			entry.Refused = true
+			hist := r.recordPreemptionRefused(ctx, policy, entry, now.Time)
+			return hist, resizeOutcomeNone
 		}
 	}
 	entry.Looks = 1

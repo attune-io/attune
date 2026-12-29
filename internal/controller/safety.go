@@ -811,16 +811,11 @@ func (r *AttunePolicyReconciler) liveContainerMatchesOriginal(pod *corev1.Pod, r
 	return resourcesEqual(c.Resources, appliedRevertTarget(pod, record, r.AllowInPlaceMemoryLimitDecrease))
 }
 
-// appliedRevertTarget is the resource set RevertPod writes after the
-// memory-limit clamp and the Guaranteed memory request raise.
-// allowInPlace is true on Kubernetes 1.34 and newer.
+// appliedRevertTarget is the resource set RevertPod writes, including an
+// inherited limit raised to the restored request. allowInPlace is true on
+// Kubernetes 1.34 and newer.
 func appliedRevertTarget(pod *corev1.Pod, record safety.ResizeRecord, allowInPlace bool) corev1.ResourceRequirements {
-	applied, _ := resize.ResolveAppliedTarget(resize.ResolveInput{
-		Target:                     record.OriginalResources,
-		Pod:                        pod,
-		Container:                  record.Container,
-		AllowInPlaceMemoryDecrease: allowInPlace,
-	})
+	applied, _ := resize.AppliedRevertTarget(pod, record.Container, record.OriginalResources, allowInPlace)
 	return applied
 }
 

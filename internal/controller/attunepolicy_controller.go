@@ -796,6 +796,11 @@ func (r *AttunePolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	// Re-check freeze immediately before apply. processWorkloads can run
 	// until prometheusTimeout; a freeze set during that window must still
 	// skip resize. Do not abort mid-PromQL.
+	// A confirm wake-list failure is already recorded. Do not start
+	// another resize in this cycle.
+	if err := r.finishConfirmStoreFailure(ctx, &policy, req.NamespacedName, nil, allCooling, startTime); err != nil {
+		return ctrl.Result{}, err
+	}
 	if isResizeMode(mode) && !allCooling && withinWindow &&
 		r.applyNotFrozen(ctx, policy.Namespace, &applyFrozen, &freezeErr) &&
 		wpResult.applyListsOK() {
@@ -813,8 +818,8 @@ func (r *AttunePolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			r.retuneHPAAfterResize(ctx, &policy, mode, history, recommendations, hpaList.Items, podsByWorkload)
 		}
 	}
-	if err := resizeCycleErr(ctx); err != nil {
-		return ctrl.Result{}, fmt.Errorf("storing resize confirm: %w", err)
+	if err := r.finishConfirmStoreFailure(ctx, &policy, req.NamespacedName, cycleResizeHistory, allCooling && newResizedCount == 0, startTime); err != nil {
+		return ctrl.Result{}, err
 	}
 	var shrinkWaiting bool
 	if isResizeMode(mode) && r.inPlacePodLevelResources() && r.Clientset != nil &&
