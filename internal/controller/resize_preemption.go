@@ -380,16 +380,23 @@ func (r *AttunePolicyReconciler) reconcileResizeConfirm(
 	workloads []client.Object,
 ) ([]attunev1alpha1.ResizeHistoryEntry, bool) {
 	logger := log.FromContext(ctx)
-	// Count a Success row that was stored on an earlier pass before this
-	// pass decides whether that ResizedAt is new. Memory stays until the
-	// live object shows the same confirm state.
-	if live := r.livePolicy(ctx, policy); live != nil {
+	// One live read covers history, confirm state, and the memory release
+	// check. Nothing writes the policy between those uses.
+	live, liveErr := r.readLiveConfirmPolicy(ctx, policy)
+	if liveErr != nil && !apierrors.IsNotFound(liveErr) {
+		logger.Info("resize confirm status is not readable; leaving it unchanged")
+		return nil, false
+	}
+	if live != nil {
 		r.observePendingConfirm(policy, live)
 		r.observePendingRevert(policy, live)
+		r.releaseConfirmMemoryFromLive(policy, live)
 	}
-	liveHist := r.liveConfirmHistory(ctx, policy)
-	r.releaseConfirmMemoryIfLive(ctx, policy)
-	entries, ok := loadConfirmEntries(ctx, r, policy)
+	var liveHist []attunev1alpha1.ResizeHistoryEntry
+	if live != nil {
+		liveHist = live.Status.ResizeHistory
+	}
+	entries, ok := confirmEntriesFromLiveRead(r, policy, live, liveErr)
 	if !ok {
 		logger.Info("resize confirm status is not readable; leaving it unchanged")
 		return nil, false
@@ -1375,6 +1382,50 @@ func pendingConfirmHas(pending []resizeConfirmEntry, entry resizeConfirmEntry) b
 		}
 	}
 	return false
+}
+
+func (r *AttunePolicyReconciler) releaseConfirmMemoryFromLive(policy, live *attunev1alpha1.AttunePolicy) {
+	mem, ok := confirmMemoryRecord(r, policy)
+	if !ok || live == nil {
+		return
+	}
+	if live.Status.ResizeConfirmState == mem.state && len(mem.pending) == 0 && len(mem.pendingRevert) == 0 {
+		r.clearConfirmMemory(policy)
+	}
+}
+
+func (r *AttunePolicyReconciler) readLiveConfirmPolicy(ctx context.Context, policy *attunev1alpha1.AttunePolicy) (*attunev1alpha1.AttunePolicy, error) {
+	if r == nil || policy == nil {
+		return nil, nil
+	}
+	reader := r.liveReader()
+	if reader == nil {
+		return nil, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var live attunev1alpha1.AttunePolicy
+	if err := reader.Get(ctx, client.ObjectKeyFromObject(policy), &live); err != nil {
+		return nil, err
+	}
+	return &live, nil
+}
+
+func confirmEntriesFromLiveRead(r *AttunePolicyReconciler, policy, live *attunev1alpha1.AttunePolicy, liveErr error) ([]resizeConfirmEntry, bool) {
+	if mem, ok := confirmMemoryRecord(r, policy); ok {
+		return cloneConfirmEntries(mem.entries), true
+	}
+	if liveErr != nil {
+		if apierrors.IsNotFound(liveErr) {
+			return cloneConfirmEntries(decodeConfirmStatus(policy)), true
+		}
+		return nil, false
+	}
+	if live != nil {
+		return cloneConfirmEntries(decodeConfirmStatus(live)), true
+	}
+	return cloneConfirmEntries(decodeConfirmStatus(policy)), true
 }
 
 func (r *AttunePolicyReconciler) releaseConfirmMemoryIfLive(ctx context.Context, policy *attunev1alpha1.AttunePolicy) {
