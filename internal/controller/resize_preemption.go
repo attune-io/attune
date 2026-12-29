@@ -289,16 +289,6 @@ func resizeCycleErr(ctx context.Context) error {
 	return st.confirmErr
 }
 
-func resizeCycleSubmitted(ctx context.Context) bool {
-	st := resizeCycleFrom(ctx)
-	if st == nil {
-		return false
-	}
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	return len(st.submitted) > 0
-}
-
 // finishConfirmStoreFailure returns the confirm-store error. History and
 // ResizeConfirmState are merged onto the stored status. The in-memory
 // policy still has a partial Workloads block, so it is not written.
