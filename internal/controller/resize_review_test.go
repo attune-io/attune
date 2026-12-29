@@ -240,6 +240,27 @@ func TestResizeConfirmSnapshotCannotRaiseEnvelope(t *testing.T) {
 	}
 }
 
+func TestResizeConfirmSnapshotCoveringRequestRestoresPreRaise(t *testing.T) {
+	t.Parallel()
+	pod := reviewGrowPod(t, "500m", "500m")
+	reviewDeferred(pod)
+	pod.Annotations = map[string]string{
+		resize.AnnotationOriginalPodResources:  "true",
+		resize.AnnotationOriginalPodCPURequest: "500m",
+	}
+	policy := reviewPolicy("confirm-snap-cover")
+	entry := reviewEntry(t, pod, "400m", "800m")
+	entry.PreRaise.Requests[corev1.ResourceCPU] = preemptionQty(t, "800m")
+	require.NoError(t, writeEntriesForTest(policy, []resizeConfirmEntry{entry}))
+	r, cs := reviewConfirmReconciler(t, policy, pod)
+	_, confirmed := r.reconcileResizeConfirm(context.Background(), policy, []client.Object{preemptionDeploy()})
+	assert.False(t, confirmed)
+	live, err := cs.CoreV1().Pods(pod.Namespace).Get(context.Background(), pod.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.NotNil(t, live.Spec.Resources)
+	assert.True(t, live.Spec.Resources.Requests.Cpu().Equal(preemptionQty(t, "800m")), "got %s", live.Spec.Resources.Requests.Cpu().String())
+}
+
 func TestResizeConfirmEnvelopeOnlyRestore(t *testing.T) {
 	t.Parallel()
 	for _, deferred := range []bool{true, false} {

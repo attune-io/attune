@@ -834,7 +834,7 @@ func (r *AttunePolicyReconciler) revertUnconfirmedGrow(ctx context.Context, entr
 		if c := findContainerByName(updated, entry.Container); c != nil {
 			c.Resources = *entry.Original.DeepCopy()
 		}
-		intended = envelopeForPreemptionRevert(updated, entry)
+		intended = envelopeForPreemptionRevert(entry)
 		updated.Spec.Resources = intended
 		_, updateErr := r.Clientset.CoreV1().Pods(entry.Namespace).UpdateResize(ctx, entry.Name, updated, metav1.UpdateOptions{})
 		return updateErr
@@ -873,7 +873,7 @@ func (r *AttunePolicyReconciler) finishPreemptionEnvelope(ctx context.Context, e
 		if requestAboveOriginal(fresh, entry) {
 			return errPreemptionNoWrite
 		}
-		intended = envelopeForPreemptionRevert(fresh, entry)
+		intended = envelopeForPreemptionRevert(entry)
 		if envelopeEqual(fresh.Spec.Resources, intended) {
 			return nil
 		}
@@ -914,64 +914,15 @@ func containerAtOriginal(pod *corev1.Pod, entry resizeConfirmEntry) bool {
 		quantityMatch(c.Resources.Requests, entry.Original.Requests, corev1.ResourceMemory)
 }
 
-func envelopeForPreemptionRevert(pod *corev1.Pod, entry resizeConfirmEntry) *corev1.ResourceRequirements {
+// envelopeForPreemptionRevert returns a copy of the saved pre-raise
+// envelope. It does not read pod annotations. A namespace editor can set
+// those quantity keys at or below PreRaise while they still cover the
+// live container requests.
+func envelopeForPreemptionRevert(entry resizeConfirmEntry) *corev1.ResourceRequirements {
 	if entry.PreRaise == nil {
 		return nil
 	}
-	base := entry.PreRaise.DeepCopy()
-	if pod == nil || pod.Annotations[resize.AnnotationOriginalPodResources] == "" {
-		return base
-	}
-	snap := snapshotWithinPreRaise(pod.Annotations, base)
-	if snap == nil || !resize.EnvelopeCoversContainers(pod, snap) {
-		return base
-	}
-	return snap
-}
-
-// snapshotWithinPreRaise overlays snapshot quantities that are at or below
-// the saved pre-raise envelope. A missing key keeps the pre-raise value.
-// A quantity above pre-raise, or a parse error, discards the snapshot.
-func snapshotWithinPreRaise(ann map[string]string, preRaise *corev1.ResourceRequirements) *corev1.ResourceRequirements {
-	if preRaise == nil {
-		return nil
-	}
-	out := preRaise.DeepCopy()
-	type item struct {
-		key     string
-		request bool
-		res     corev1.ResourceName
-	}
-	items := []item{
-		{resize.AnnotationOriginalPodCPURequest, true, corev1.ResourceCPU},
-		{resize.AnnotationOriginalPodMemoryRequest, true, corev1.ResourceMemory},
-		{resize.AnnotationOriginalPodCPULimit, false, corev1.ResourceCPU},
-		{resize.AnnotationOriginalPodMemoryLimit, false, corev1.ResourceMemory},
-	}
-	for _, it := range items {
-		raw := ann[it.key]
-		if raw == "" {
-			continue
-		}
-		q, err := resource.ParseQuantity(raw)
-		if err != nil {
-			return nil
-		}
-		list := out.Requests
-		if !it.request {
-			list = out.Limits
-		}
-		have, ok := list[it.res]
-		if !ok || q.Cmp(have) > 0 {
-			return nil
-		}
-		if it.request {
-			out.Requests[it.res] = q
-		} else {
-			out.Limits[it.res] = q
-		}
-	}
-	return out
+	return entry.PreRaise.DeepCopy()
 }
 
 func (r *AttunePolicyReconciler) recordPreemptionRefused(
